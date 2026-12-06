@@ -6,7 +6,7 @@ import { store, prefs } from '../../core/store.js';
 import { kvTable } from '../../ui/table.js';
 import { field, formGrid, readForm } from '../../ui/form.js';
 import { toast } from '../../ui/toast.js';
-import { refreshSummary } from '../../main.js';
+import { refreshSummary } from '../../core/live.js';
 
 export async function mount(el, ctx) {
   const me = await api.get(adm('/me'));

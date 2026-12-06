@@ -8,7 +8,7 @@ import { LEVEL_NAMES } from '../../core/constants.js';
 import { fmtMoney } from '../../core/format.js';
 import { badge, alertBox } from '../../ui/badge.js';
 import { defaultLeagueYearId } from '../../ui/selectors.js';
-import { refreshTimestamp } from '../../main.js';
+import { refreshTimestamp } from '../../core/live.js';
 
 export { badge };
 

@@ -12,7 +12,7 @@ import { confirm } from '../../ui/modal.js';
 import { toast } from '../../ui/toast.js';
 import { progressWidget, runTracked } from '../../ui/task-runner.js';
 import { levelSelect, defaultLeagueYearId } from '../../ui/selectors.js';
-import { refreshTimestamp, refreshSummary } from '../../main.js';
+import { refreshTimestamp, refreshSummary } from '../../core/live.js';
 
 export async function mount(el, ctx) {
   const lyid = defaultLeagueYearId() || 1;

@@ -13,7 +13,7 @@ import { openModal, confirm, showResult } from '../../ui/modal.js';
 import { toast } from '../../ui/toast.js';
 import { progressWidget, runTracked } from '../../ui/task-runner.js';
 import { loadTypes, typeByName, paramFields, readParams, scheduleLabel, PRESETS } from './_shared.js';
-import { refreshSummary } from '../../main.js';
+import { refreshSummary } from '../../core/live.js';
 
 export async function mount(el, ctx) {
   setHtml(el, html`
