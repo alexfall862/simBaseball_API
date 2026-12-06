@@ -700,3 +700,236 @@ def offseason_checklist_step(ctx: JobContext) -> Dict[str, Any]:
     sub_ctx = JobContext(ctx.engine, sub_params, run_id=ctx.run_id, log_fn=ctx._log_fn,
                          progress_fn=ctx._progress_fn, cancel_fn=ctx._cancel_fn)
     return sub.fn(sub_ctx)
+
+
+# ---------------------------------------------------------------------------
+# Calendar-schedulable actions (draft, brackets, special events, milestones).
+# Each one checks its own precondition and ends as 'skipped' (not 'failed')
+# when there is nothing to do, so it can sit on a schedule safely.
+# ---------------------------------------------------------------------------
+_LEVEL_CHOICES = [9, 8, 7, 6, 5, 3]
+
+
+def _draft_phase(conn, lyid: int) -> Optional[str]:
+    from sqlalchemy import text
+    return conn.execute(text("SELECT phase FROM draft_state WHERE league_year_id = :i"), {"i": lyid}).scalar()
+
+
+@job("draft_start", title="Draft: start", group="market", dangerous=True,
+     description="Starts the initialized draft (round 1 clock begins; sets the DRAFT phase). "
+                 "Skips unless draft_state is in SETUP (initialize it in the Draft tab first).",
+     params={"league_year_id": P_LYID})
+def draft_start_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.draft import start_draft
+    lyid = ctx.league_year_id()
+    with ctx.engine.begin() as conn:
+        phase = _draft_phase(conn, lyid)
+        if phase != "SETUP":
+            ctx.skip(f"draft phase is {phase or 'not initialized'}; start needs SETUP")
+        return start_draft(conn, lyid)
+
+
+@job("draft_run_auto_rounds", title="Draft: run auto rounds", group="market",
+     description="Makes every pick of the current run of auto rounds (locks team preferences on first use). "
+                 "Skips when the draft is not in progress or the current round is live.",
+     params={"league_year_id": P_LYID})
+def draft_run_auto_rounds_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.draft import execute_auto_rounds
+    lyid = ctx.league_year_id()
+    with ctx.engine.begin() as conn:
+        if _draft_phase(conn, lyid) != "IN_PROGRESS":
+            ctx.skip("draft is not in progress")
+        try:
+            picks = execute_auto_rounds(conn, lyid)
+        except ValueError as e:
+            ctx.skip(str(e))
+    return {"picks_made": len(picks), "picks": picks}
+
+
+@job("draft_advance_signing", title="Draft: close picks, open signing", group="market", dangerous=True,
+     description="Moves the draft to the SIGNING phase. Does not check that every pick was made.",
+     params={"league_year_id": P_LYID})
+def draft_advance_signing_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.draft import advance_to_signing
+    lyid = ctx.league_year_id()
+    with ctx.engine.begin() as conn:
+        phase = _draft_phase(conn, lyid)
+        if phase not in ("IN_PROGRESS", "PAUSED"):
+            ctx.skip(f"draft phase is {phase or 'not initialized'}")
+        return advance_to_signing(conn, lyid)
+
+
+@job("draft_complete", title="Draft: complete (end signing)", group="market", dangerous=True,
+     description="Completes the draft: unsigned picks return to school.",
+     params={"league_year_id": P_LYID})
+def draft_complete_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.draft import complete_draft
+    lyid = ctx.league_year_id()
+    with ctx.engine.begin() as conn:
+        phase = _draft_phase(conn, lyid)
+        if phase != "SIGNING":
+            ctx.skip(f"draft phase is {phase or 'not initialized'}; complete needs SIGNING")
+        res = complete_draft(conn, lyid)
+    return res if isinstance(res, dict) else {"completed": True}
+
+
+@job("playoffs_generate", title="Playoffs: generate bracket", group="season", dangerous=True,
+     description="Seeds a level's postseason from the standings and creates round 1 "
+                 "(MLB: Wild Card; MiLB 5-8: quarterfinals; college 3: the 64-team field and regionals). "
+                 "Skips if the bracket already exists.",
+     phases=["REGULAR_SEASON"],
+     params={"league_year_id": P_LYID,
+             "league_level": {"type": "int", "default": 9, "label": "League level", "choices": _LEVEL_CHOICES},
+             "start_week": {"type": "int", "label": "Start week", "optional": True,
+                            "help": "Blank = 53 for MLB, 40 otherwise (college regionals follow the conference tournaments)."}})
+def playoffs_generate_job(ctx: JobContext) -> Dict[str, Any]:
+    from services import playoffs as po
+    lyid = ctx.league_year_id()
+    lvl = int(ctx.params.get("league_level") or 9)
+    start_week = int(ctx.params.get("start_week") or (53 if lvl == 9 else 40))
+    with ctx.engine.begin() as conn:
+        try:
+            if lvl == 9:
+                field = po.determine_mlb_playoff_field(conn, lyid)
+                res = po.create_mlb_bracket(conn, lyid, field, start_week)
+            elif lvl == 3:
+                field = po.determine_cws_field(conn, lyid)
+                res = po.create_cws_bracket(conn, lyid, field, start_week)
+            elif 5 <= lvl <= 8:
+                field = po.determine_milb_playoff_field(conn, lyid, lvl)
+                res = po.create_milb_bracket(conn, lyid, lvl, field, start_week)
+            else:
+                raise ValueError(f"level {lvl} has no playoff format")
+        except ValueError as e:
+            if "exist" in str(e).lower():
+                ctx.skip(str(e))
+            raise
+    res["league_level"] = lvl
+    return res
+
+
+@job("playoffs_advance", title="Playoffs: advance round", group="season",
+     description="Creates the next round once the current one is complete (safe to repeat; "
+                 "use 'process results and advance' if results may be untracked).",
+     phases=["REGULAR_SEASON"],
+     params={"league_year_id": P_LYID,
+             "league_level": {"type": "int", "default": 9, "label": "League level", "choices": _LEVEL_CHOICES}})
+def playoffs_advance_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.playoffs import advance_round, advance_cws_round
+    lyid = ctx.league_year_id()
+    lvl = int(ctx.params.get("league_level") or 9)
+    with ctx.engine.begin() as conn:
+        res = advance_cws_round(conn, lyid) if lvl == 3 else advance_round(conn, lyid, lvl)
+    if isinstance(res, dict) and res.get("error"):
+        ctx.skip(str(res["error"]))
+    return {"league_level": lvl, **(res or {})}
+
+
+@job("conf_tournaments_generate", title="College: generate conference tournaments", group="season", dangerous=True,
+     description="Creates every conference tournament from the standings. Skips if they already exist.",
+     phases=["REGULAR_SEASON"],
+     params={"league_year_id": P_LYID, "start_week": {"type": "int", "default": 25, "label": "Start week"}})
+def conf_tournaments_generate_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.playoffs import create_conf_tournaments
+    lyid = ctx.league_year_id()
+    with ctx.engine.begin() as conn:
+        try:
+            return create_conf_tournaments(conn, lyid, start_week=int(ctx.params.get("start_week") or 25))
+        except ValueError as e:
+            if "exist" in str(e).lower():
+                ctx.skip(str(e))
+            raise
+
+
+@job("conf_tournaments_advance", title="College: advance conference tournaments", group="season",
+     description="Advances every conference tournament whose round is complete (safe to repeat).",
+     phases=["REGULAR_SEASON"],
+     params={"league_year_id": P_LYID, "start_week": {"type": "int", "default": 25, "label": "Start week"}})
+def conf_tournaments_advance_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.playoffs import advance_conf_tournaments
+    with ctx.engine.begin() as conn:
+        res = advance_conf_tournaments(conn, ctx.league_year_id(), start_week=int(ctx.params.get("start_week") or 25))
+    if isinstance(res, dict) and res.get("error"):
+        ctx.skip(str(res["error"]))
+    return res
+
+
+@job("recruiting_rankings_regenerate", title="Recruiting: regenerate star rankings", group="market",
+     description="Rebuilds the HS star rankings for the year (recruiting week 0→1 also does this).",
+     params={"league_year_id": P_LYID})
+def recruiting_rankings_regenerate_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.recruiting import compute_star_rankings
+    lyid = ctx.league_year_id()
+    with ctx.engine.begin() as conn:
+        res = compute_star_rankings(conn, lyid)
+    return res if isinstance(res, dict) else {"ranked_players": res, "league_year_id": lyid}
+
+
+@job("allstar_simulate", title="All-Star Game: play", group="season",
+     description="Simulates an All-Star event whose rosters are set (create it with rosters in the All-Star tab first).",
+     params={"event_id": {"type": "int", "label": "All-Star event ID"}})
+def allstar_simulate_job(ctx: JobContext) -> Dict[str, Any]:
+    from sqlalchemy import text
+    from services.allstar import simulate_allstar_game
+    eid = int(ctx.params["event_id"])
+    with ctx.engine.begin() as conn:
+        st = conn.execute(text("SELECT status FROM special_events WHERE id = :i AND event_type = 'allstar'"),
+                          {"i": eid}).scalar()
+        if st not in ("roster_ready", "setup"):
+            ctx.skip(f"event {eid} status is {st or 'missing'}")
+        return simulate_allstar_game(conn, eid)
+
+
+_WBC_STEPS = {
+    # step: (required event status, service function name)
+    "generate_rosters": ("teams_created", "generate_wbc_rosters"),
+    "generate_pool_games": ("roster_ready", "generate_pool_games"),
+    "process_pool_results": ("pool_play", "process_pool_results"),
+    "generate_knockout": ("pool_play", "generate_knockout_bracket"),
+    "advance_knockout": ("knockout", "advance_wbc_knockout"),
+}
+
+
+@job("wbc_step", title="WBC: run a step", group="season",
+     description="Runs one World Baseball Classic step when the event is at the right stage "
+                 "(rosters → pool games → pool results → knockout → advance). Skips otherwise, "
+                 "so a step can be scheduled without creating duplicate games.",
+     params={"event_id": {"type": "int", "label": "WBC event ID"},
+             "step": {"type": "str", "label": "Step", "choices": list(_WBC_STEPS)}})
+def wbc_step_job(ctx: JobContext) -> Dict[str, Any]:
+    from sqlalchemy import text
+    from services import wbc
+    eid = int(ctx.params["event_id"])
+    step = str(ctx.params.get("step") or "")
+    if step not in _WBC_STEPS:
+        raise ValueError(f"step must be one of {list(_WBC_STEPS)}")
+    need, fn_name = _WBC_STEPS[step]
+    with ctx.engine.begin() as conn:
+        ev = conn.execute(text("SELECT status, league_year_id FROM special_events WHERE id = :i AND event_type = 'wbc'"),
+                          {"i": eid}).mappings().first()
+        if not ev or ev["status"] != need:
+            ctx.skip(f"event {eid} status is {ev['status'] if ev else 'missing'}; {step} needs {need}")
+        if step == "advance_knockout":
+            rows = conn.execute(text("""
+                SELECT round, COUNT(*) AS n, SUM(status = 'complete') AS done FROM playoff_series
+                WHERE league_year_id = :ly AND conference = 'WBC' GROUP BY round"""),
+                {"ly": ev["league_year_id"]}).mappings().all()
+            have = {r["round"]: (int(r["n"]), int(r["done"] or 0)) for r in rows}
+            latest = next((r for r in ("F", "SF", "QF") if r in have), None)
+            if latest is None or have[latest][1] < have[latest][0]:
+                ctx.skip(f"knockout round {latest or '?'} is not complete")
+        res = getattr(wbc, fn_name)(conn, eid)
+    if isinstance(res, dict) and res.get("error"):
+        ctx.skip(str(res["error"]))
+    return {"step": step, **(res or {})}
+
+
+@job("milestone", title="Calendar milestone (no action)", group="calendar",
+     description="Does nothing but mark a date on the league calendar: trade deadline, "
+                 "lineup lock, an announcement. Use the 'planned' or 'once' schedule.",
+     params={"title": {"type": "str", "label": "Title"},
+             "category": {"type": "str", "label": "Category", "default": "season",
+                          "choices": ["season", "games", "postseason", "special_events", "free_agency",
+                                      "draft", "recruiting", "ifa", "admin"]}})
+def milestone_job(ctx: JobContext) -> Dict[str, Any]:
+    return {"title": ctx.params.get("title"), "category": ctx.params.get("category")}

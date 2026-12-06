@@ -23,6 +23,7 @@ export const AREAS = [
     id: 'jobs', title: 'Jobs', icon: '⏱',
     tabs: [
       { id: 'scheduled', title: 'Scheduled Jobs', load: () => import('./jobs/scheduled.js') },
+      { id: 'calendar', title: 'League Calendar', load: () => import('./jobs/calendar.js') },
       { id: 'runs', title: 'Run History', load: () => import('./jobs/runs.js') },
       { id: 'tasks', title: 'Background Tasks', load: () => import('./jobs/tasks.js') },
       { id: 'logs', title: 'Logs', load: () => import('./jobs/logs.js') },

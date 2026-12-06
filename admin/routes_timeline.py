@@ -246,30 +246,26 @@ def _projection(eng, ts, weeks_in_season: int, max_week: int, is_current: bool):
             if sim_job is None and j["job_type"] in ("sim_next_subweek", "run_week") and fires:
                 sim_job = (j, fires)
         if sim_job and is_current and ts.get("Phase") == "REGULAR_SEASON":
-            j, fires = sim_job
+            # Week -> date from the shared league calendar projection
+            # (services/league_events.py), the same one the public schedule uses.
+            from services.league_events import get_calendar
+            j, _fires = sim_job
             tz = ZoneInfo(j.get("timezone") or DEFAULT_TZ)
-            per_fire = 4 if j["job_type"] == "run_week" else 1
+            now_utc = utcnow()
+            cal = get_calendar(eng, start=now_utc, end=now_utc + timedelta(days=365), public_only=False,
+                               include_past=False, categories=["games", "postseason"])
             week = int(ts.get("Week") or 1)
             done = sum(1 for k in ("GamesARan", "GamesBRan", "GamesCRan", "GamesDRan") if ts.get(k))
-            # subweek slots remaining in current week
-            remaining = 4 - done
             week_dates: Dict[str, str] = {}
-            i = 0
-            horizon = max(max_week, weeks_in_season + POSTSEASON_WEEKS_GUESS)
-            cur_week = week
-            slots_left = remaining
-            while cur_week <= horizon and i < len(fires):
-                if str(cur_week) not in week_dates and (cur_week != week or done == 0):
-                    week_dates[str(cur_week)] = fires[i].replace(tzinfo=timezone.utc).astimezone(tz).date().isoformat()
-                elif cur_week == week and done > 0:
-                    week_dates.setdefault(str(cur_week), "in progress")
-                slots_left -= per_fire
-                i += 1
-                if slots_left <= 0:
-                    cur_week += 1
-                    slots_left = 4
+            if done:
+                week_dates[str(week)] = "in progress"
+            for ev in cal["events"]:
+                w = (ev.get("detail") or {}).get("week")
+                if w is None or str(w) in week_dates:
+                    continue
+                week_dates[str(w)] = datetime.fromisoformat(ev["start"].replace("Z", "+00:00")).astimezone(tz).date().isoformat()
             projection = {
-                "basis": f"{j['name']} ({'1 week' if per_fire == 4 else '1 subweek'} per fire)",
+                "basis": f"league calendar projection (scheduled jobs; first: {j['name']})",
                 "job_id": j["id"],
                 "week_dates": week_dates,
                 "regular_season_end": week_dates.get(str(weeks_in_season)),

@@ -318,6 +318,12 @@ def create_app(config_object=Config):
     except Exception as e:
         app.logger.exception("Failed to register tutorial blueprint: %s", e)
 
+    try:
+        from calendar_feed import calendar_feed_bp
+        app.register_blueprint(calendar_feed_bp, url_prefix="/api/v1")
+    except Exception as e:
+        app.logger.exception("Failed to register calendar_feed blueprint: %s", e)
+
     from admin import admin_bp
     # Secure session cookie
     app.secret_key = os.getenv("FLASK_SECRET", os.urandom(32))
