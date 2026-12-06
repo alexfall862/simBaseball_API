@@ -7,8 +7,8 @@ import { esc, on, q } from '../../core/html.js';
 import { ALL_LEVELS, levelName, positionLabel } from '../../core/constants.js';
 import { fmtNum } from '../../core/format.js';
 import { badge } from '../../ui/badge.js';
-import { fillSelect } from '../../ui/selectors.js';
 import { openModal } from '../../ui/modal.js';
+import { multiSelect } from '../../ui/multiselect.js';
 
 export const REPORT_LEVELS = Object.freeze([...ALL_LEVELS, 2, 1]);
 export const POS_CODES = Object.freeze(['sp', 'rp', 'c', 'fb', 'sb', 'tb', 'ss', 'lf', 'cf', 'rf', 'dh']);
@@ -98,10 +98,20 @@ export async function loadSnapshotYears(signal) {
 
 // ── Filter bar ────────────────────────────────────────────────────────────
 // Field names match the API's query params, so read() can be passed straight
-// through and written to the URL hash.
+// through and written to the URL hash. Set filters are multi-selects (a comma
+// list; nothing ticked = no filter); a player matches a set filter when he has
+// any of its values, and different filters combine with AND. The org filter is
+// two pickers, pro orgs and college programs (plus the two amateur pools);
+// their selections are sent together as org_id.
 
-const FILTER_KEYS = Object.freeze(['basis', 'level', 'org_id', 'ptype', 'pos', 'age_min', 'age_max', 'pot_min',
-  'tag', 'q', 'delta_min', 'delta_max', 'z_min', 'raw_min', 'dovr_min', 'retired', 'signed']);
+const FILTER_KEYS = Object.freeze(['basis', 'level', 'org_kind', 'org_id', 'ptype', 'pos', 'pot', 'tag',
+  'age_min', 'age_max', 'q', 'delta_min', 'delta_max', 'z_min', 'raw_min', 'dovr_min', 'retired']);
+const INPUT_KEYS = Object.freeze(['basis', 'age_min', 'age_max', 'q', 'delta_min', 'delta_max', 'z_min',
+  'raw_min', 'dovr_min', 'retired']);
+
+export const ORG_KIND_LABELS = Object.freeze({
+  pro: 'Pro org', college: 'College program', amateur: 'Amateur pool (HS / intl)', none: 'No org',
+});
 
 /** Filters as URL params: every filter key present, blank when unset, so a
  *  cleared filter also leaves the hash (setParams merges). */
@@ -113,21 +123,18 @@ export function filterBarMarkup({ full = false } = {}) {
   const opt = (v, l) => `<option value="${esc(v)}">${esc(l)}</option>`;
   const num = (name, label, step = '1', w = '90px') =>
     `<div class="form-group"><label>${esc(label)}</label><input type="number" name="${name}" step="${step}" style="width:${w}" /></div>`;
+  const ms = (key, label) => `<div class="form-group"><label>${esc(label)}</label><div data-ms-key="${key}"></div></div>`;
   return `
     <div class="row rep-filters">
       <div class="form-group"><label>Team basis</label><select name="basis" title="Season org: who held the player in the season just played. Current org: who holds him now (moves with FA, the draft, trades).">${opt('season', 'Season org')}${opt('current', 'Current org')}</select></div>
-      <div class="form-group"><label>Level</label><select name="level"><option value="">All levels</option>${REPORT_LEVELS.map(l => opt(l, `${l} - ${levelName(l)}`)).join('')}</select></div>
-      <div class="form-group"><label>Org</label><select name="org_id"><option value="">All orgs</option></select></div>
-      <div class="form-group"><label>Type</label><select name="ptype">${opt('', 'All')}${opt('Pitcher', 'Pitchers')}${opt('Position', 'Position players')}</select></div>
-      <div class="form-group"><label>Position</label><select name="pos"><option value="">All</option>${POS_CODES.map(p => opt(p, positionLabel(p))).join('')}</select></div>
+      ${ms('org_kind', 'Org type')}${ms('pro_org', 'Pro orgs')}${ms('college_org', 'College programs')}
+      ${ms('level', 'Level')}${ms('ptype', 'Type')}${ms('pos', 'Position')}${ms('pot', 'Potential')}
       ${num('age_min', 'Age from', '1', '70px')}${num('age_max', 'Age to', '1', '70px')}
-      <div class="form-group"><label>Potential ≥</label><select name="pot_min"><option value="">Any</option>${GRADES.map(g => opt(g, g)).join('')}</select></div>
       ${full ? `
-      <div class="form-group"><label>Notable</label><select name="tag"><option value="">Any</option></select></div>
+      ${ms('tag', 'Notable')}
       <div class="form-group"><label>Name or ID</label><input type="text" name="q" style="width:150px" /></div>
       ${num('delta_min', 'Δ raw ≥', '0.5')}${num('delta_max', 'Δ raw ≤', '0.5')}${num('z_min', 'z ≥', '0.1')}
       ${num('raw_min', 'Raw after ≥', '1')}${num('dovr_min', 'OVR ≥', '5')}
-      <div class="form-group"><label>Contract</label><select name="signed" title="Reads the team basis: season org or current org.">${opt('', 'Any')}${opt('1', 'Has an org')}${opt('0', 'No org')}</select></div>
       <div class="form-group"><label>Retired</label><select name="retired">${opt('', 'Include')}${opt('0', 'Exclude')}${opt('1', 'Only retired')}</select></div>` : ''}
       <div class="form-group"><label>&nbsp;</label><div class="row">
         <button class="btn btn-primary" data-action="apply" type="button">Apply</button>
@@ -135,58 +142,94 @@ export function filterBarMarkup({ full = false } = {}) {
     </div>`;
 }
 
+const splitList = (v) => (v == null || v === '' ? [] : String(v).split(',').map(x => x.trim()).filter(Boolean));
+
 /**
  * Wire a filter bar rendered by filterBarMarkup inside `root`.
- * Returns { read(), write(params), loadOrgs(lyid), setTags(rules) }.
+ * Returns { read(), write(params), loadOrgs(lyid), setTags(rules), field(name) }.
  */
 export function bindFilterBar(root, { signal, onApply }) {
   const field = (k) => q(root, `[name="${k}"]`);
+  const mount = (key, opts) => {
+    const box = q(root, `[data-ms-key="${key}"]`);
+    return box ? multiSelect(box, { signal, ...opts }) : null;
+  };
+  const MS = {
+    org_kind: mount('org_kind', { placeholder: 'All types', title: 'Reads the team basis',
+      options: Object.entries(ORG_KIND_LABELS).map(([v, l]) => ({ value: v, label: l })) }),
+    pro_org: mount('pro_org', { placeholder: 'All pro orgs', searchable: true, options: [] }),
+    college_org: mount('college_org', { placeholder: 'All programs', searchable: true, options: [] }),
+    level: mount('level', { placeholder: 'All levels', options: REPORT_LEVELS.map(l => ({
+      value: l, label: `${l} - ${levelName(l)}`, group: l >= 4 ? 'Professional' : 'Amateur' })) }),
+    ptype: mount('ptype', { placeholder: 'All', options: [{ value: 'Pitcher', label: 'Pitchers' }, { value: 'Position', label: 'Position players' }] }),
+    pos: mount('pos', { placeholder: 'All', options: POS_CODES.map(p => ({ value: p, label: positionLabel(p),
+      group: p === 'sp' || p === 'rp' ? 'Pitchers' : 'Position players' })) }),
+    pot: mount('pot', { placeholder: 'Any', options: [...GRADES].reverse().map(g => ({ value: g, label: g })) }),
+    tag: mount('tag', { placeholder: 'Any', options: [] }),
+  };
+  // Org ids set before the org lists load (URL, slice click): kept here and
+  // handed to the right picker by loadOrgs.
+  let pendingOrgIds = [];
+  let orgKindById = new Map();
+
   const read = () => {
     const out = {};
-    for (const k of FILTER_KEYS) {
+    for (const k of INPUT_KEYS) {
       const f = field(k);
       if (f && f.value !== '') out[k] = f.value;
     }
     if (out.basis === 'season') delete out.basis;
+    for (const k of ['org_kind', 'level', 'ptype', 'pos', 'pot', 'tag']) {
+      const v = MS[k] ? MS[k].get() : [];
+      if (v.length) out[k] = v.join(',');
+    }
+    const orgs = [...(MS.pro_org ? MS.pro_org.get() : []), ...(MS.college_org ? MS.college_org.get() : []),
+      ...pendingOrgIds];
+    if (orgs.length) out.org_id = [...new Set(orgs)].join(',');
     return out;
   };
   const write = (p) => {
-    for (const k of FILTER_KEYS) {
+    p = p || {};
+    for (const k of INPUT_KEYS) {
       const f = field(k);
-      if (!f) continue;
-      const v = p && p[k] != null ? String(p[k]) : '';
-      if (f.tagName === 'SELECT' && v && !Array.from(f.options).some(o => o.value === v)) {
-        f.dataset.pending = v;   // option list not loaded yet (orgs, tags)
-      } else {
-        f.value = k === 'basis' && !v ? 'season' : v;
-      }
+      if (f) f.value = k === 'basis' ? (p.basis || 'season') : (p[k] != null ? String(p[k]) : '');
     }
-  };
-  const restorePending = (f) => {
-    if (f && f.dataset.pending && Array.from(f.options).some(o => o.value === f.dataset.pending)) {
-      f.value = f.dataset.pending;
+    for (const k of ['org_kind', 'level', 'ptype', 'pos', 'pot', 'tag']) {
+      if (MS[k]) MS[k].set(splitList(p[k]));
     }
-    if (f) delete f.dataset.pending;
+    const ids = splitList(p.org_id);
+    MS.pro_org && MS.pro_org.set(ids.filter(i => orgKindById.get(i) === 'pro'));
+    MS.college_org && MS.college_org.set(ids.filter(i => orgKindById.has(i) && orgKindById.get(i) !== 'pro'));
+    pendingOrgIds = ids.filter(i => !orgKindById.has(i));
   };
   async function loadOrgs(lyid) {
-    const f = field('org_id');
-    if (!f || !lyid) return;
-    const cur = f.dataset.pending || f.value;
+    if (!lyid || (!MS.pro_org && !MS.college_org)) return;
+    const keep = [...(MS.pro_org ? MS.pro_org.get() : []), ...(MS.college_org ? MS.college_org.get() : []), ...pendingOrgIds];
     const basis = field('basis') ? field('basis').value : 'season';
     try {
       const d = await api.get(adm('/progression-report/orgs'), { signal, quiet: true, params: { league_year_id: lyid, basis } });
-      fillSelect(f, (d.orgs || []).map(o => ({ value: o.id, label: o.abbrev })), { value: cur, placeholder: 'All orgs' });
-      f.dataset.pending = cur;
-      restorePending(f);
+      const orgs = d.orgs || [];
+      orgKindById = new Map(orgs.map(o => [String(o.id), o.kind]));
+      MS.pro_org.setOptions(orgs.filter(o => o.kind === 'pro').map(o => ({ value: o.id, label: o.abbrev })));
+      MS.college_org.setOptions([
+        ...orgs.filter(o => o.kind === 'college').map(o => ({ value: o.id, label: o.abbrev, group: 'College programs' })),
+        ...orgs.filter(o => o.kind === 'amateur').map(o => ({ value: o.id, label: o.abbrev, group: 'Amateur pools' })),
+      ]);
+      MS.pro_org.set(keep.filter(i => orgKindById.get(i) === 'pro'));
+      MS.college_org.set(keep.filter(i => orgKindById.has(i) && orgKindById.get(i) !== 'pro'));
+      // An org with nobody on this basis stays in the filter (it matches nobody).
+      pendingOrgIds = keep.filter(i => !orgKindById.has(i));
     } catch (_) { /* leave as-is */ }
   }
   function setTags(rules) {
-    const f = field('tag');
-    if (!f || !rules) return;
-    const cur = f.dataset.pending || f.value;
-    fillSelect(f, Object.entries(rules).map(([k, r]) => ({ value: k, label: `${r.label} (${r.kind})` })), { value: cur, placeholder: 'Any' });
-    f.dataset.pending = cur;
-    restorePending(f);
+    if (!MS.tag || !rules) return;
+    MS.tag.setOptions(Object.entries(rules).map(([k, r]) => ({ value: k, label: r.label, group: r.kind === 'good' ? 'Good' : 'Bad' }))
+      .sort((a, b) => a.group.localeCompare(b.group) * -1));
+  }
+  /** Org label for a scope line ("NYY, LAD" / "3 orgs"). */
+  function orgLabel() {
+    const parts = [MS.pro_org, MS.college_org].filter(m => m && m.get().length).map(m => m.label());
+    return parts.join(' + ');
   }
   on(root, 'click', (e) => {
     const b = e.target.closest('[data-action="apply"], [data-action="reset"]');
@@ -195,9 +238,9 @@ export function bindFilterBar(root, { signal, onApply }) {
     onApply(read());
   }, signal);
   on(root, 'keydown', (e) => {
-    if (e.key === 'Enter' && e.target.closest('.rep-filters input')) onApply(read());
+    if (e.key === 'Enter' && e.target.closest('.rep-filters input:not(.ms-search)')) onApply(read());
   }, signal);
-  return { read, write, loadOrgs, setTags, field };
+  return { read, write, loadOrgs, setTags, field, orgLabel, ms: MS };
 }
 
 // ── Player detail modal ───────────────────────────────────────────────────

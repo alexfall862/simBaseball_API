@@ -25,14 +25,17 @@ const SORTS = [
 
 // Saved slices: one click sets the filters and the sort.
 const PRESETS = [
-  { label: 'MLB breakouts', p: { level: '9', tag: 'breakout' }, sort: 'z', dir: 'desc' },
-  { label: 'Top prospects (≤22, pot B+)', p: { age_max: '22', pot_min: 'B+' }, sort: 'raw_post', dir: 'desc' },
+  { label: 'MLB breakouts', p: { level: '9', tag: 'breakout,attr_spike' }, sort: 'z', dir: 'desc' },
+  { label: 'Pro farm risers (A–AAA)', p: { org_kind: 'pro', level: '8,7,6,5' }, sort: 'z', dir: 'desc' },
+  { label: 'Top prospects (≤22, pot B+)', p: { age_max: '22', pot: 'A+,A,A-,B+' }, sort: 'raw_post', dir: 'desc' },
   { label: 'Stalled prospects', p: { tag: 'prospect_stall' }, sort: 'z', dir: 'asc' },
   { label: 'Veterans in decline (33+)', p: { age_min: '33', level: '9' }, sort: 'delta', dir: 'asc' },
   { label: 'Late bloomers', p: { tag: 'late_bloomer' }, sort: 'delta', dir: 'desc' },
-  { label: 'College risers', p: { level: '3' }, sort: 'delta', dir: 'desc' },
+  { label: 'College risers', p: { org_kind: 'college' }, sort: 'delta', dir: 'desc' },
+  { label: 'College breakouts', p: { org_kind: 'college', tag: 'breakout,attr_spike,dovr_jump' }, sort: 'z', dir: 'desc' },
   { label: 'HS class', p: { level: '2' }, sort: 'raw_post', dir: 'desc' },
-  { label: 'Unsigned now', p: { basis: 'current', signed: '0', retired: '0' }, sort: 'raw_post', dir: 'desc' },
+  { label: 'All bad news', p: { tag: 'collapse,attr_crater,prospect_stall,steep_decline,dovr_drop' }, sort: 'z', dir: 'asc' },
+  { label: 'Unsigned now', p: { basis: 'current', org_kind: 'none', retired: '0' }, sort: 'raw_post', dir: 'desc' },
 ];
 
 export async function mount(el, ctx) {

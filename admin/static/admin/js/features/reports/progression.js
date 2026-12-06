@@ -16,8 +16,11 @@ import {
   fmtDelta, attrLabel, snapshotNote, levelLabel, filterUrlParams,
 } from './_shared.js';
 
+// Matches the API's org kind order (group keys for org_kind are indexes).
+const ORG_KIND_ORDER = ['pro', 'college', 'amateur', 'none'];
+
 const GROUPS = [
-  ['level', 'Level'], ['org', 'Org'], ['age_band', 'Age band'], ['age', 'Age'],
+  ['level', 'Level'], ['org_kind', 'Org type'], ['org', 'Org'], ['age_band', 'Age band'], ['age', 'Age'],
   ['ptype', 'Player type'], ['pos', 'Position'], ['pot', 'Mean potential'], ['tag', 'Notable tag'],
 ];
 
@@ -162,14 +165,15 @@ export async function mount(el, ctx) {
 
   function describeScope(f) {
     const parts = [];
-    const orgSel = filters.field('org_id');
-    if (f.org_id) parts.push(orgSel.options[orgSel.selectedIndex]?.text || `org ${f.org_id}`);
-    if (f.level) parts.push(levelLabel(Number(f.level)));
-    if (f.ptype) parts.push(f.ptype === 'Pitcher' ? 'pitchers' : 'position players');
-    if (f.pos) parts.push(f.pos.toUpperCase());
+    const ms = filters.ms;
+    if (f.org_kind) parts.push(ms.org_kind.label());
+    if (f.org_id) parts.push(filters.orgLabel() || `${f.org_id.split(',').length} orgs`);
+    if (f.level) parts.push(ms.level.label());
+    if (f.ptype) parts.push(ms.ptype.label());
+    if (f.pos) parts.push(ms.pos.label());
     if (f.age_min || f.age_max) parts.push(`age ${f.age_min || '…'}–${f.age_max || '…'}`);
-    if (f.pot_min) parts.push(`potential ≥ ${f.pot_min}`);
-    return parts.length ? parts.join(', ') : 'Whole league';
+    if (f.pot) parts.push(`potential ${ms.pot.label()}`);
+    return parts.length ? parts.join(' · ') : 'Whole league';
   }
 
   // ── Renderers ───────────────────────────────────────────────────────────
@@ -275,6 +279,7 @@ export async function mount(el, ctx) {
     const p = { ly: lyid, ...filters.read() };
     if (groupBy === 'level' && g.key !== -1) p.level = g.key;
     else if (groupBy === 'org' && g.key !== -1) p.org_id = g.key;
+    else if (groupBy === 'org_kind') p.org_kind = ORG_KIND_ORDER[g.key] || '';
     else if (groupBy === 'age') { p.age_min = g.key; p.age_max = g.key; }
     else if (groupBy === 'age_band') {
       const m = /^(\d+)-(\d+)$/.exec(g.label);
@@ -283,7 +288,7 @@ export async function mount(el, ctx) {
       else if (g.label.endsWith('+')) p.age_min = g.label.slice(0, -1);
     } else if (groupBy === 'ptype') p.ptype = g.key;
     else if (groupBy === 'pos' && g.key !== '?') p.pos = g.key;
-    else if (groupBy === 'pot' && g.label !== '?') p.pot_min = g.label;
+    else if (groupBy === 'pot' && g.label !== '?') p.pot = g.label;
     else if (groupBy === 'tag' && g.key) p.tag = g.key;
     ctx.navigate('reports', 'explorer', p);
   }

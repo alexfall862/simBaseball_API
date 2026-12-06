@@ -43,6 +43,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from sqlalchemy import text
 
 from player_engine.constants import ALL_ABILITIES, PITCH_SLOTS, PITCH_SUB_ABILITIES
+from services.org_constants import (INTAM_ORG_ID, MLB_ORG_MAX, MLB_ORG_MIN, USHS_ORG_ID,
+                                    is_college_org)
 
 log = logging.getLogger("app")
 
@@ -175,9 +177,11 @@ def derive_row(pre: Dict[str, Any], post: Dict[str, Any], meta: Dict[str, Any]) 
         "pot": mean_grade(pots.get(c[:-5] + "_pot") for c in rel),
         "season_org_id": meta.get("season_org_id"),
         "season_org": meta.get("season_org"),
+        "season_org_kind": org_kind(meta.get("season_org_id")),
         "season_level": None if season_level is None else int(season_level),
         "cur_org_id": meta.get("cur_org_id"),
         "cur_org": meta.get("cur_org"),
+        "cur_org_kind": org_kind(meta.get("cur_org_id")),
         "cur_level": meta.get("cur_level"),
         "retired": meta.get("retired"),
         "raw_pre": _r(raw_pre), "raw_post": _r(raw_post),
@@ -259,21 +263,65 @@ def _level_key(basis: str) -> str:
     return "cur_level" if basis == "current" else "season_level"
 
 
+ORG_KINDS: Dict[str, str] = {"pro": "Pro org", "college": "College program",
+                             "amateur": "Amateur pool (HS / international)", "none": "No org"}
+
+
+def org_kind(org_id: Optional[int]) -> str:
+    """pro (MLB orgs and their affiliates), college, amateur (the USHS and
+    INTAM pools) or none (no contract)."""
+    if org_id is None:
+        return "none"
+    oid = int(org_id)
+    if MLB_ORG_MIN <= oid <= MLB_ORG_MAX:
+        return "pro"
+    if oid in (INTAM_ORG_ID, USHS_ORG_ID):
+        return "amateur"
+    if is_college_org(oid):
+        return "college"
+    return "none"
+
+
+def _list(params: Dict[str, Any], key: str) -> List[str]:
+    """A filter value as a list: comma-separated string or a list."""
+    v = params.get(key)
+    if v is None or v == "":
+        return []
+    items = v if isinstance(v, (list, tuple)) else str(v).split(",")
+    return [str(x).strip() for x in items if str(x).strip()]
+
+
+def _int_set(params: Dict[str, Any], key: str) -> set:
+    try:
+        return {int(x) for x in _list(params, key)}
+    except ValueError:
+        raise ValueError(f"{key} must be a comma list of integers")
+
+
 def filter_rows(rows: Iterable[Dict[str, Any]], params: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Apply explorer filters. ``basis`` = season (default) or current picks
-    which org/level the org and level filters read."""
+    which org/level the org, org kind and level filters read.
+
+    Set filters take a comma list and match any of their values: level,
+    org_id, org_kind (pro, college, amateur, none), ptype, pos, pot (exact
+    mean-potential grades), tag (a player with any of the tags). Different
+    filters combine with AND."""
     basis = params.get("basis") or "season"
     org_id_key, _ = _org_key(basis)
+    kind_key = "cur_org_kind" if basis == "current" else "season_org_kind"
     level_key = _level_key(basis)
-    levels = {int(x) for x in str(params.get("level") or "").split(",") if x.strip()}
-    org_id = _num(params, "org_id")
-    ptype = params.get("ptype") or None
-    pos = {p.strip().lower() for p in str(params.get("pos") or "").split(",") if p.strip()}
-    tag = params.get("tag") or None
+    levels = _int_set(params, "level")
+    org_ids = _int_set(params, "org_id")
+    kinds = set(_list(params, "org_kind"))
+    bad = kinds - set(ORG_KINDS)
+    if bad:
+        raise ValueError(f"org_kind must be from {sorted(ORG_KINDS)}")
+    ptypes = set(_list(params, "ptype"))
+    pos = {p.lower() for p in _list(params, "pos")}
+    tags = set(_list(params, "tag"))
+    pots = set(_list(params, "pot"))
     q = (params.get("q") or "").strip().lower()
-    pot_min = params.get("pot_min") or None
     retired = params.get("retired")  # None = all, "0" = active only, "1" = retired only
-    signed = params.get("signed")    # None = all, "1" = has an org on the basis, "0" = none
     bounds = {k: _num(params, k) for k in (
         "age_min", "age_max", "delta_min", "delta_max", "z_min", "z_max",
         "raw_min", "raw_max", "dovr_min", "dovr_max")}
@@ -281,25 +329,23 @@ def filter_rows(rows: Iterable[Dict[str, Any]], params: Dict[str, Any]) -> List[
     for r in rows:
         if levels and r.get(level_key) not in levels:
             continue
-        if org_id is not None and r.get(org_id_key) != int(org_id):
+        if org_ids and r.get(org_id_key) not in org_ids:
             continue
-        if ptype and r.get("ptype") != ptype:
+        if kinds and r.get(kind_key) not in kinds:
+            continue
+        if ptypes and r.get("ptype") not in ptypes:
             continue
         if pos and str(r.get("pos") or "").lower() not in pos:
             continue
-        if tag and tag not in r.get("tags", ()):
+        if tags and not tags.intersection(r.get("tags", ())):
+            continue
+        if pots and r.get("pot") not in pots:
             continue
         if q and q not in str(r.get("name") or "").lower() and q != str(r.get("player_id")):
-            continue
-        if pot_min and grade_index(r.get("pot")) < grade_index(pot_min):
             continue
         if retired == "0" and r.get("retired"):
             continue
         if retired == "1" and not r.get("retired"):
-            continue
-        if signed == "1" and r.get(org_id_key) is None:
-            continue
-        if signed == "0" and r.get(org_id_key) is not None:
             continue
         ok = True
         for key, field in (("age", "age"), ("delta", "delta"), ("z", "z"),
@@ -332,7 +378,7 @@ def _age_band(age: int) -> str:
     return "?"
 
 
-GROUP_BYS = ("level", "org", "age", "age_band", "ptype", "pos", "pot", "tag")
+GROUP_BYS = ("level", "org_kind", "org", "age", "age_band", "ptype", "pos", "pot", "tag")
 
 
 def _group_keys(r: Dict[str, Any], group_by: str, basis: str) -> List[Tuple[Any, str]]:
@@ -343,6 +389,9 @@ def _group_keys(r: Dict[str, Any], group_by: str, basis: str) -> List[Tuple[Any,
         oid_k, oab_k = _org_key(basis)
         oid = r.get(oid_k)
         return [(oid if oid is not None else -1, r.get(oab_k) or ("No org" if oid is None else f"org {oid}"))]
+    if group_by == "org_kind":
+        k = r.get("cur_org_kind" if basis == "current" else "season_org_kind") or "none"
+        return [(list(ORG_KINDS).index(k), ORG_KINDS[k])]
     if group_by == "age":
         return [(r["age"], str(r["age"]))]
     if group_by == "age_band":
@@ -504,8 +553,8 @@ def sort_rows(rows: List[Dict[str, Any]], sort: str, desc: bool) -> List[Dict[st
     return present + missing
 
 
-CSV_FIELDS = ("player_id", "name", "ptype", "pos", "age", "pot", "season_org", "season_level",
-              "cur_org", "cur_level", "retired", "raw_pre", "raw_post", "delta", "z",
+CSV_FIELDS = ("player_id", "name", "ptype", "pos", "age", "pot", "season_org", "season_org_kind", "season_level",
+              "cur_org", "cur_org_kind", "cur_level", "retired", "raw_pre", "raw_post", "delta", "z",
               "cohort_mean", "dovr_pre", "dovr_post", "dovr_delta", "n_up", "n_down",
               "top_gain_attr", "top_gain", "top_loss_attr", "top_loss", "tags")
 
@@ -660,7 +709,7 @@ def _meta_block(ds: Dict[str, Any], league_year_id: int) -> Dict[str, Any]:
     return {"league_year_id": int(league_year_id), "players": len(ds["rows"]),
             "built_at": ds["built_at"], "build_seconds": ds["build_seconds"],
             "stages": [{"stage": s, "players": n, "taken_at": at} for s, n, at in ds["fingerprint"]],
-            "tag_rules": TAG_RULES, "group_bys": list(GROUP_BYS)}
+            "tag_rules": TAG_RULES, "group_bys": list(GROUP_BYS), "org_kinds": ORG_KINDS}
 
 
 def report_summary(conn, league_year_id: int, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -712,4 +761,6 @@ def report_orgs(conn, league_year_id: int, basis: str = "season") -> Dict[str, A
     for r in ds["rows"]:
         if r.get(oid_k) is not None:
             seen[r[oid_k]] = r.get(oab_k) or f"org {r[oid_k]}"
-    return {"orgs": [{"id": k, "abbrev": v} for k, v in sorted(seen.items(), key=lambda kv: kv[1] or "")]}
+    return {"org_kinds": ORG_KINDS,
+            "orgs": [{"id": k, "abbrev": v, "kind": org_kind(k)}
+                     for k, v in sorted(seen.items(), key=lambda kv: kv[1] or "")]}

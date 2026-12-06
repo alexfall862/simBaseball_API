@@ -4,18 +4,19 @@ All read-only, admin session. Data: services/progression_report.py (the
 end-season snapshot pair for one league year, cached per worker).
 
 Common query params (filters): league_year_id (required), basis=season|current
-(which org/level the org and level filters and groupings read), level (comma
-list), org_id, ptype (Pitcher|Position), pos (comma list), tag, q (name or id),
-pot_min (grade), retired (0|1), signed (0|1: org on the basis or none), age_min/max, delta_min/max, z_min/max,
-raw_min/max, dovr_min/max.
+(which org/level the org, org-kind and level filters and groupings read).
+Set filters take comma lists and match any value: level, org_id, org_kind
+(pro|college|amateur|none), ptype (Pitcher|Position), pos, pot (grades), tag
+(any of). Also q (name or id), retired (0|1), and ranges age_min/max,
+delta_min/max, z_min/max, raw_min/max, dovr_min/max. Filters combine with AND.
 
-GET /admin/progression-report/summary   + group_by=level|org|age|age_band|ptype|pos|pot|tag
+GET /admin/progression-report/summary   + group_by=level|org_kind|org|age|age_band|ptype|pos|pot|tag
      {overall, histogram, attributes, groups?, matched, tag_rules, stages, ...}
 GET /admin/progression-report/movers    + n, by=delta|z|dovr_delta
      {gainers, losers, attr_gains, attr_losses}
 GET /admin/progression-report/players   + sort, dir, limit (≤2000), offset, format=csv
 GET /admin/progression-report/player/<id>
-GET /admin/progression-report/orgs      + basis
+GET /admin/progression-report/orgs      + basis  -> {orgs:[{id, abbrev, kind}], org_kinds}
 """
 
 from flask import Response, request

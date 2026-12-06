@@ -18,6 +18,7 @@ from services.progression_report import (  # noqa: E402
     filter_rows,
     mean_grade,
     movers,
+    org_kind,
     relevant_cols,
     score_cohorts,
     sort_rows,
@@ -133,7 +134,7 @@ def rows():
     return finish([
         make(1, 40, 44, age=22, org=1, cur_org=2),
         make(2, 50, 49, age=31, org=1, cur_org=None),
-        make(3, 30, 33, age=19, level=3, org=5, cur_org=5),
+        make(3, 30, 33, age=19, level=3, org=100, cur_org=100),
         make(4, 45, 46, age=27, ptype="Pitcher", org=2, cur_org=2, retired="unsigned"),
     ])
 
@@ -141,6 +142,39 @@ def rows():
 def test_filter_basis_org(rows):
     assert {r["player_id"] for r in filter_rows(rows, {"org_id": "1"})} == {1, 2}
     assert {r["player_id"] for r in filter_rows(rows, {"org_id": "2", "basis": "current"})} == {1, 4}
+
+
+def test_org_kind():
+    assert [org_kind(x) for x in (None, 1, 30, 31, 200, 339, 340, 341)] == \
+        ["none", "pro", "pro", "college", "college", "amateur", "amateur", "college"]
+
+
+def test_filter_multi_values(rows):
+    ids = lambda p: {r["player_id"] for r in filter_rows(rows, p)}  # noqa: E731
+    assert ids({"org_id": "1,100"}) == {1, 2, 3}
+    assert ids({"org_kind": "college"}) == {3}
+    assert ids({"org_kind": "pro,college"}) == {1, 2, 3, 4}
+    assert ids({"org_kind": "none", "basis": "current"}) == {2}
+    assert ids({"org_kind": "pro", "level": "3,9"}) == {1, 2, 4}
+    assert ids({"ptype": "Pitcher,Position"}) == {1, 2, 3, 4}
+    assert ids({"pos": "SP"}) == {4}
+    assert ids({"org_id": ["1", "2"]}) == {1, 2, 4}
+    with pytest.raises(ValueError):
+        filter_rows(rows, {"org_kind": "nfl"})
+    with pytest.raises(ValueError):
+        filter_rows(rows, {"level": "x"})
+
+
+def test_filter_tag_any_and_pot_set():
+    rs = finish([make(1, 40, 45, age=34, attr_moves={"power": 16}),
+                 make(2, 50, 44, age=35),
+                 make(3, 40, 40, pots={c[:-5] + "_pot": "B" for c in BASE_COLS})])
+    ids = lambda p: {r["player_id"] for r in filter_rows(rs, p)}  # noqa: E731
+    assert ids({"tag": "attr_spike"}) == {1}
+    assert ids({"tag": "attr_spike,steep_decline"}) == {1, 2}
+    assert ids({"pot": "B"}) == {3}
+    assert ids({"pot": "A,B"}) == {3}
+    assert ids({"pot": "A"}) == set()
 
 
 def test_filter_misc(rows):
@@ -151,7 +185,6 @@ def test_filter_misc(rows):
     assert {r["player_id"] for r in filter_rows(rows, {"age_min": "20", "age_max": "30"})} == {1, 4}
     assert [r["player_id"] for r in filter_rows(rows, {"delta_min": "3.5"})] == [1]
     assert [r["player_id"] for r in filter_rows(rows, {"q": "p3"})] == [3]
-    assert [r["player_id"] for r in filter_rows(rows, {"signed": "0", "basis": "current"})] == [2]
     with pytest.raises(ValueError):
         filter_rows(rows, {"age_min": "abc"})
 
@@ -172,6 +205,8 @@ def test_summarize_groups(rows):
     s2 = summarize(rows, "org", basis="current")
     assert "No org" in {g["label"] for g in s2["groups"]}
     assert summarize(rows, "age_band")["groups"]
+    kinds = {g["label"]: g["n"] for g in summarize(rows, "org_kind")["groups"]}
+    assert kinds == {"Pro org": 3, "College program": 1}
     with pytest.raises(ValueError):
         summarize(rows, "bogus")
 
