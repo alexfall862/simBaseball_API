@@ -12,6 +12,7 @@ from services.org_constants import (
     MLB_ORG_MIN, MLB_ORG_MAX,
     is_college_org,
 )
+from services.attribute_visibility import _load_scouting_actions_single
 
 # All valid scouting action types
 ALL_ACTION_TYPES = frozenset({
@@ -149,16 +150,13 @@ def perform_scouting_action(conn, org_id, league_year_id, player_id, action_type
     config_key, fallback = _COST_CONFIG_KEYS[action_type]
     cost = int(config.get(config_key, fallback))
 
-    # Idempotent: already unlocked -> return without charging
-    existing = conn.execute(
-        text("""
-            SELECT id FROM scouting_actions
-            WHERE org_id = :org_id AND player_id = :pid AND action_type = :atype
-        """),
-        {"org_id": org_id, "pid": player_id, "atype": action_type},
-    ).first()
+    # Unlocks in force for this league year. Attribute unlocks bought in an
+    # earlier league year have expired (progression changed the ratings) and
+    # can be bought again; potential unlocks are permanent.
+    unlocked_now = _load_scouting_actions_single(conn, org_id, player_id, league_year_id)
 
-    if existing:
+    # Idempotent: already unlocked -> return without charging
+    if action_type in unlocked_now:
         budget = get_or_create_budget(conn, org_id, league_year_id)
         return {
             "status": "already_unlocked",
@@ -171,14 +169,7 @@ def perform_scouting_action(conn, org_id, league_year_id, player_id, action_type
     # Check prerequisites
     prereq = _PREREQUISITES.get(action_type)
     if prereq:
-        has_prereq = conn.execute(
-            text("""
-                SELECT id FROM scouting_actions
-                WHERE org_id = :org_id AND player_id = :pid AND action_type = :atype
-            """),
-            {"org_id": org_id, "pid": player_id, "atype": prereq},
-        ).first()
-        if not has_prereq:
+        if prereq not in unlocked_now:
             raise ValueError(
                 f"Must unlock '{prereq}' before '{action_type}'"
             )
@@ -204,12 +195,17 @@ def perform_scouting_action(conn, org_id, league_year_id, player_id, action_type
         {"cost": cost, "org_id": org_id, "ly_id": league_year_id},
     )
 
-    # Record action
+    # Record action. The table keeps one row per (org, player, action), so a
+    # re-scout of an expired attribute unlock moves that row to this year.
     conn.execute(
         text("""
             INSERT INTO scouting_actions
                 (org_id, league_year_id, player_id, action_type, points_spent)
             VALUES (:org_id, :ly_id, :pid, :atype, :cost)
+            AS new_row ON DUPLICATE KEY UPDATE
+                league_year_id = new_row.league_year_id,
+                points_spent = new_row.points_spent,
+                created_at = CURRENT_TIMESTAMP
         """),
         {
             "org_id": org_id,
@@ -336,16 +332,9 @@ def get_player_scouting_visibility(conn, org_id, player_id):
     else:
         pool = "pro"
 
-    # Get unlocked actions for this org + player
-    actions = conn.execute(
-        text("""
-            SELECT action_type FROM scouting_actions
-            WHERE org_id = :org_id AND player_id = :pid
-        """),
-        {"org_id": org_id, "pid": player_id},
-    ).all()
-    unlocked = [r[0] for r in actions]
-    unlocked_set = set(unlocked)
+    # Unlocks in force for this org + player (expired attribute unlocks dropped)
+    unlocked_set = _load_scouting_actions_single(conn, org_id, player_id)
+    unlocked = sorted(unlocked_set)
 
     # Build available actions based on pool and org type
     available = []
