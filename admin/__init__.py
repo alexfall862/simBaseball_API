@@ -4841,3 +4841,4 @@ from admin import routes_summary  # noqa: E402,F401
 from admin import routes_jobs  # noqa: E402,F401
 from admin import routes_timeline  # noqa: E402,F401
 from admin import routes_assignments  # noqa: E402,F401
+from admin import routes_progression  # noqa: E402,F401

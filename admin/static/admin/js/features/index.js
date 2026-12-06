@@ -62,6 +62,13 @@ export const AREAS = [
     ],
   },
   {
+    id: 'reports', title: 'Reports', icon: '▥',
+    tabs: [
+      { id: 'progression', title: 'Progression Report', load: () => import('./reports/progression.js') },
+      { id: 'explorer', title: 'Roster Explorer', load: () => import('./reports/explorer.js') },
+    ],
+  },
+  {
     id: 'analytics', title: 'Analytics', icon: '📈',
     tabs: [
       { id: 'stats', title: 'Stats', load: () => import('./analytics/stats.js') },

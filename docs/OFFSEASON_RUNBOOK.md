@@ -158,6 +158,8 @@ Contract processing expires only contracts whose **completed** season was their 
 | New classes (after progression) | HS freshmen (US, age `hs_entry_age`) and INTAM entrants (international, `intam_entry_age`) are generated to refill both pools to `hs_pool_target` / `intam_pool_target`. |
 | Year tables | `scouting_budgets` for every org, `ifa_state` + `ifa_bonus_pools` (from Y's standings), `recruiting_state`, `player_listed_position` for Y+1. |
 
+**Reviewing what progression did:** admin *Reports → Progression Report* (league KPIs, change distribution, attribute profile, slices by level / org / age / position / potential, top movers, single-attribute moves, notable-development tags) and *Reports → Roster Explorer* (every player with his season org, current org and change; filters, quick slices, CSV export with every attribute delta). Both read the `pre_progression` / `post_progression` snapshot pair, so they work any time after End Season (`/admin/progression-report/*`, `services/progression_report.py`). If `snapshot_pre_error` or `snapshot_post_error` appears in the End Season response, the pair is missing and the report will be empty for that year. End Season carries on after a snapshot error, so check for that table before you run it: `SELECT COUNT(*) FROM player_rating_snapshots`.
+
 All sizes and thresholds live in `league_config` (defaults in `services/league_config.py`). Schema: `migrations/season2_amateur_pipeline.sql` (apply before the real end-season).
 
 The old `POST /api/v1/transactions/end-of-season` route, which ran the same contract processing without the one-shot guard, now returns `410 Gone`. The *Run End of Season* button in the Contracts section calls `/games/end-season` like this card does.
