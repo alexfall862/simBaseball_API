@@ -499,7 +499,9 @@ def credits_from_results(results: List[Dict[str, Any]], lv: LevelCfg,
                          ) -> Tuple[Dict[int, Dict[str, float]], Set[Tuple[int, str]]]:
     """Game-equivalent credit per (player, position) from engine results.
     Field positions: innings / 9. Pitcher: (1 + innings / 9) per appearance,
-    scaled so a full season of starting or relieving is about one season."""
+    scaled so a full season of starting or relieving is about one season.
+    Innings come from the engine's ``outs`` (outs / 3) when present; older
+    engine builds only send whole ``innings``."""
     from services.stat_accumulator import _FIELDING_POS_NORMALIZE
     game_type_by_id = game_type_by_id or {}
     credits: Dict[int, Dict[str, float]] = {}
@@ -522,7 +524,10 @@ def credits_from_results(results: List[Dict[str, Any]], lv: LevelCfg,
                 pos = _FIELDING_POS_NORMALIZE.get(pos_part.lower(), pos_part.lower())
                 if pos not in POSITIONS:
                     continue
-                innings = max(0, int(f.get("innings", 0) or 0))
+                if f.get("outs") is not None:
+                    innings = max(0, int(f.get("outs") or 0)) / 3.0
+                else:
+                    innings = max(0, int(f.get("innings", 0) or 0))
             except (TypeError, ValueError, AttributeError):
                 continue
             if pos == "p":
@@ -1255,7 +1260,10 @@ def admin_status(conn, league_year_id: Optional[int] = None) -> Dict[str, Any]:
         out.update({
             "year": year, "weeks_in_season": weeks_in_season,
             "practice_weeks_run": done,
-            "practice_weeks_missing": [w for w in range(1, completed + 1) if w not in done],
+            # Gaps are counted from the first week practice ran, so weeks
+            # played before the system was deployed are not flagged.
+            "practice_weeks_missing": ([w for w in range(min(done), completed + 1) if w not in done]
+                                       if done else []),
             "camp_drill": runs.get(f"camp_drill:{int(league_year_id)}"),
             "decay": runs.get(f"decay:{year}"),
             "previous_decay": runs.get(f"decay:{year - 1}"),

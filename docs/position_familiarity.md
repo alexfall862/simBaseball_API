@@ -106,6 +106,22 @@ button to resolve them.
 
 ## Turning it on
 
+From the API container's terminal (Coolify), after the deploy that contains
+this code:
+
+```
+python scripts/season2_camp_migration.py --check     # read-only: what is still to apply
+python scripts/season2_camp_migration.py --apply     # applies what is missing (type APPLY)
+python scripts/familiarity_backfill.py --status
+python scripts/familiarity_backfill.py --backfill    # one time (type BACKFILL)
+python scripts/familiarity_backfill.py --intensity 0.25   # when ready
+```
+
+The migration runner applies the whole Season 2 chain in order and skips what
+is already there; the last two files are `fix_growth_curves_n_f_inversion.sql`
+and `season2_position_familiarity.sql`. The backfill and the intensity are
+also on the admin page.
+
 1. Apply `migrations/season2_position_familiarity.sql`.
 2. Run the backfill once. It seeds every player:
    - with recorded fielding time: his most-played position at the cap of the
@@ -113,8 +129,9 @@ button to resolve them.
    - rostered at college or above with no recorded time: his listed position at
      his level's ready line;
    - everyone else: synthetic amateur experience.
-3. Set the intensity. Until the engine consumes `familiarity_penalty`, the dial
-   only affects automatic lineups and default gameplans.
+3. Set the intensity. It reaches games only once the engine build that reads
+   `familiarity_penalty` is deployed; before that the dial only affects
+   automatic lineups and default gameplans.
 
 A player with no familiarity rows at all is treated as neutral, so a missed
 seeding never becomes a silent full penalty. Running the backfill again with

@@ -1,11 +1,20 @@
 # Positional familiarity: engine spec
 
 For the game engine team. The API now sends a per-position familiarity penalty
-for every player. This document says what arrives, what we are asking the
-engine to do with it, and what we need back in the results.
+for every player. This document says what arrives, what the engine does with
+it, and what it sends back.
 
-Nothing breaks if the engine ignores the new field: until it is consumed, games
-play exactly as they do today.
+**Status (2026-12-07): implemented in BaseballGameV5**, together with the three
+fixes listed under "Things we noticed". Engine tests:
+`BaseballGameV5/tests/test_familiarity_and_fixes.py`. The point and timing
+values below are engine baselines (`familiarity_points_field`,
+`familiarity_points_throwacc`, `familiarity_points_throwpower`,
+`familiarity_points_catcher`, `familiarity_decision_sigma`,
+`familiarity_transfer_delay`) and can be overridden per level through
+`level_configs[level].game`.
+
+With every value at 0 (or the key missing) a game is identical, draw for draw,
+to one without the feature.
 
 ## What the API sends
 

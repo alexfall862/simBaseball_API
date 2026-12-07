@@ -12,6 +12,8 @@ Chain (docs/OFFSEASON_RUNBOOK.md / MASTER_PLAN_SEASON_2 §12), applied strictly 
   5. season2_amateur_pipeline.sql      (contains ALTERs that fail if re-run)
   6. season2_progression_camp.sql
   7. season2_fa_durability.sql
+  8. fix_growth_curves_n_f_inversion.sql
+  9. season2_position_familiarity.sql
 
 Every statement is classified before it runs:
   * ALTER TABLE .. ADD COLUMN ..     skipped when all columns exist; REFUSES if only some exist
@@ -39,6 +41,8 @@ CHAIN = [
     "season2_amateur_pipeline.sql",
     "season2_progression_camp.sql",
     "season2_fa_durability.sql",
+    "fix_growth_curves_n_f_inversion.sql",
+    "season2_position_familiarity.sql",
 ]
 
 
@@ -185,6 +189,20 @@ def status_notes(s: Schema):
                                                 + f"; growth_curves max age {mx}")
     except Exception as e:  # noqa: BLE001
         notes["season2_progression_camp.sql"] = str(e)
+    try:
+        n = s.q("""SELECT COUNT(*) FROM growth_curves n JOIN growth_curves f
+                   ON f.age = n.age AND f.grade = 'F' WHERE n.grade = 'N' AND n.prog_mode > f.prog_mode""")[0][0]
+        notes["fix_growth_curves_n_f_inversion.sql"] = f"ages where N is above F: {n}" + (" (fixed)" if not n else "")
+    except Exception as e:  # noqa: BLE001
+        notes["fix_growth_curves_n_f_inversion.sql"] = str(e)
+    try:
+        cols = s.columns("player_position_experience")
+        tables = ["player_practice", "player_practice_attr_weeks", "familiarity_runs"]
+        notes["season2_position_familiarity.sql"] = (
+            f"player_position_experience.familiarity={'ok' if 'familiarity' in cols else 'MISSING'}, "
+            + ", ".join(f"{t}={'ok' if s.table_exists(t) else 'MISSING'}" for t in tables))
+    except Exception as e:  # noqa: BLE001
+        notes["season2_position_familiarity.sql"] = str(e)
     return notes
 
 

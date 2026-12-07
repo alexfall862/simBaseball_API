@@ -170,6 +170,12 @@ def test_game_credits_from_engine_results():
     assert credits[13]["p"] == pytest.approx(unit)                 # a reliever's out still counts
     assert (13, "p") in active
     assert 14 not in credits and 15 not in credits
+    # newer engine builds send outs: two outs is 2/3 of an inning, not 0
+    credits2, _ = fam.credits_from_results(
+        [{"game_id": 4, "stats": {"fielders": {"16_cf": {"innings": 0, "outs": 2},
+                                               "17_p": {"innings": 0, "outs": 2}}}}], lv)
+    assert credits2[16]["cf"] == pytest.approx(2 / 27)
+    assert credits2[17]["p"] == pytest.approx((1 + 2 / 27) * unit)
     # a season of starting and a season of relieving are worth about the same
     starter = 30 * (1 + 6 / 9) * unit
     reliever = 60 * (1 + 1 / 9) * unit
