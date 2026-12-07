@@ -14,9 +14,10 @@ This module reads the *internal* play-by-play view, which includes ratings.
 Nothing it returns may contain a rating: only derived display numbers
 (services.replay_display) and positions (services.replay_plate) go out.
 
-Field-view tracks (fielders, throws, runners) are phase 3. Until then a beat
-that happens on the field has ``field_tracks: null`` and carries the recorded
-events the tracks will be built from.
+A beat that happens on the field (a ball in play, a steal, a pickoff) carries
+``field_tracks`` from services.replay_field: where every fielder, runner and
+the ball is over time. It is null for games stored before the engine emitted
+the play events and runner moves the tracks are built from.
 """
 
 from typing import Any, Dict, List, Optional
@@ -25,8 +26,13 @@ from sqlalchemy import text as sa_text
 
 from services import pbp_normalize as N
 from services.pbp_codec import load_pbp
+import logging
+
 from services.replay_display import DISPLAY_VERSION, batted_ball_display
-from services.replay_plate import ZONE, build_pitch
+from services.replay_field import FIELD, build_attempt_tracks, build_in_play_tracks
+from services.replay_plate import ZONE, batter_side, build_pitch
+
+logger = logging.getLogger("app")
 
 REPLAY_VIEW_VERSION = 1
 
@@ -81,6 +87,21 @@ def _engine_value(raw: Dict[str, Any], key: str) -> Any:
 
 def _bases(raw: Dict[str, Any], keys) -> Dict[str, Optional[int]]:
     return {label: _pid(raw.get(key)) for label, key in zip(("1B", "2B", "3B"), keys)}
+
+
+def _defense(raw: Dict[str, Any]) -> Dict[str, Optional[int]]:
+    defense = {position: _pid(raw.get(key)) for key, position in _FIELD_POSITIONS}
+    defense["pitcher"] = _pid(raw.get("Pitcher"))
+    return defense
+
+
+def _tracks(build, raw: Dict[str, Any], **kwargs: Any) -> Optional[Dict[str, Any]]:
+    """Run a field choreographer; a failure costs the picture, not the view."""
+    try:
+        return build(**kwargs)
+    except Exception:
+        logger.exception("replay: field tracks failed for action %s", raw.get("ID"))
+        return None
 
 
 def _half(raw: Dict[str, Any]) -> Optional[str]:
@@ -256,8 +277,14 @@ def _attempt_beat(raw: Dict[str, Any], kind: str, state: Dict[str, Any]) -> Dict
         },
         "events": events,
         "text": (result or kind).replace("_", " ").capitalize(),
-        "field_tracks": None,
     })
+    beat["field_tracks"] = _tracks(
+        build_attempt_tracks, raw,
+        game_id=state.get("game_id"), action_id=raw.get("ID"), defense=_defense(raw),
+        batter_id=_pid(raw.get("Batter")),
+        batter_side=batter_side(_engine_value(raw, "batter_hand"),
+                                _engine_value(raw, "pitcher_hand")),
+        attempt=beat["attempt"], runner_moves=beat["runner_moves"])
     return beat
 
 
@@ -320,7 +347,18 @@ def _pitch_beat(raw: Dict[str, Any], outcomes: Dict[str, Any], state: Dict[str, 
             "events": _clean_events(raw.get("Play_Events")),
             "timing": _clean_timing(raw.get("Play_Timing")),
         }
-        beat["field_tracks"] = None
+        display = beat["in_play"]["display"]
+        beat["field_tracks"] = _tracks(
+            build_in_play_tracks, raw,
+            game_id=game_id, action_id=raw.get("ID"), defense=_defense(raw),
+            batter_id=_pid(raw.get("Batter")), batter_side=pitch["batter"]["side"],
+            trajectory=trajectory, depth=beat["in_play"]["depth"],
+            spray_angle_deg=display.get("spray_angle_deg"),
+            distance_ft=display.get("distance_ft"),
+            home_to_first_s=display.get("home_to_first_s"),
+            fielder_id=beat["in_play"]["fielder_id"],
+            events=beat["in_play"]["events"], timing=beat["in_play"]["timing"],
+            runner_moves=beat["runner_moves"])
         beat["text"] = "In play: " + (result or "out").replace("_", " ")
     return beat
 
@@ -403,7 +441,8 @@ def build_view(raw_actions: List[Dict[str, Any]], game: Dict[str, Any], n: int,
     top = summary.get("half") == "top"
     batting, fielding = (away, home) if top else (home, away)
 
-    state: Dict[str, Any] = {"count": {"balls": 0, "strikes": 0}, "bases": None}
+    state: Dict[str, Any] = {"count": {"balls": 0, "strikes": 0}, "bases": None,
+                             "game_id": game_id}
     beats: List[Dict[str, Any]] = []
     for raw in matchup["actions"]:
         beats.extend(_beats_for_action(raw, state, game_id))
@@ -415,9 +454,7 @@ def build_view(raw_actions: List[Dict[str, Any]], game: Dict[str, Any], n: int,
         if pid in people:
             people[pid]["jersey_number"] = number
 
-    first = matchup["actions"][0]
-    defense = {position: _pid(first.get(key)) for key, position in _FIELD_POSITIONS}
-    defense["pitcher"] = _pid(first.get("Pitcher"))
+    defense = _defense(matchup["actions"][0])
 
     entry = _manifest_entry(matchup)
     return {
@@ -433,6 +470,7 @@ def build_view(raw_actions: List[Dict[str, Any]], game: Dict[str, Any], n: int,
         "people": sorted(people.values(), key=lambda p: p["id"]),
         "defense": defense,
         "strike_zone": ZONE,
+        "field": FIELD,
         "beats": beats,
         "playback": PLAYBACK,
     }

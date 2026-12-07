@@ -16,6 +16,19 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 
+-- ── Archive copy of the action list that older rows carry inside
+--    boxscore_json (stats.playbyplay). scripts/game_replay_phase0.py
+--    slim-boxscores moves it here, compressed. NO endpoint reads this column:
+--    archived games keep showing exactly what they showed before. ──
+SET @sql := IF(
+    (SELECT COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'game_results' AND COLUMN_NAME = 'play_by_play_archive_z') = 0,
+    'ALTER TABLE game_results ADD COLUMN play_by_play_archive_z MEDIUMBLOB NULL AFTER play_by_play_z',
+    'SELECT 1');
+PREPARE stmt FROM @sql;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
 -- ── Team logo URL (seeded by scripts/game_replay_phase0.py seed-logos). ──
 SET @sql := IF(
     (SELECT COUNT(*) FROM information_schema.COLUMNS

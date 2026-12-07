@@ -114,3 +114,23 @@ def load_pbp(row: Mapping[str, Any], *, internal: bool = False) -> Optional[List
     blob = row["play_by_play_z"] if "play_by_play_z" in row else None
     text = row["play_by_play_json"] if "play_by_play_json" in row else None
     return decode_pbp(text, blob, internal=internal)
+
+
+def split_boxscore(boxscore: Any):
+    """
+    Separate the engine's embedded play-by-play from a boxscore.
+
+    The engine's boxscore carries a verbatim copy of the game's action list at
+    ``stats.playbyplay`` (about 800 KB a game). Returns ``(slim, actions)``:
+    the boxscore without that key, and the list that was there (None when the
+    boxscore has no such copy). The input is not modified.
+    """
+    if not isinstance(boxscore, dict):
+        return boxscore, None
+    stats = boxscore.get("stats")
+    if not isinstance(stats, dict) or "playbyplay" not in stats:
+        return boxscore, None
+    slim = {**boxscore, "stats": {k: v for k, v in stats.items() if k != "playbyplay"}}
+    actions = stats.get("playbyplay")
+    return slim, actions if isinstance(actions, list) and actions else None
+

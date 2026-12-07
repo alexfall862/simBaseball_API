@@ -11,7 +11,7 @@ from sqlalchemy import MetaData, Table, select, and_
 
 logger = logging.getLogger(__name__)
 from services.sim_failure_log import log_phase2_failure, log_missing_games
-from services.pbp_codec import encode_pbp
+from services.pbp_codec import encode_pbp, split_boxscore
 
 
 # ---------------------------------------------------------------------------
@@ -191,14 +191,10 @@ def _prepare_result_json(result, game_result_data, league_level):
         return None, None
     boxscore_raw = result.get("boxscore") or game_result_data.get("boxscore")
     pbp_raw = result.get("play_by_play") or game_result_data.get("play_by_play")
-    if isinstance(boxscore_raw, dict) and isinstance(boxscore_raw.get("stats"), dict) \
-            and "playbyplay" in boxscore_raw["stats"]:
-        box_stats = boxscore_raw["stats"]
-        if not pbp_raw:
-            pbp_raw = box_stats.get("playbyplay")
-        # Copies, so the caller's result dict is left as it was.
-        boxscore_raw = {**boxscore_raw,
-                        "stats": {k: v for k, v in box_stats.items() if k != "playbyplay"}}
+    # split_boxscore copies, so the caller's result dict is left as it was.
+    boxscore_raw, box_actions = split_boxscore(boxscore_raw)
+    if not pbp_raw:
+        pbp_raw = box_actions
     boxscore_str = json.dumps(boxscore_raw) if boxscore_raw else None
     pbp_trimmed = _trim_play_by_play(pbp_raw) if pbp_raw else None
     pbp_blob = encode_pbp(pbp_trimmed)

@@ -1,6 +1,6 @@
 # Visual Game Replay: Plan
 
-Status: **Phases 0, 1 and 2 built 2026-12-06, not yet deployed.** Phases 3-7 not started.
+Status: **Phases 0-3 built 2026-12-06, not yet deployed.** Phases 4-7 not started.
 See section 14 for what was built, how to deploy it, and what the work found.
 
 Goal: let users watch simulated baseball games, in the way the volleyball sim
@@ -376,7 +376,7 @@ soon as phase 2 produces a payload.
 
 ---
 
-## 14. Built so far (phases 0, 1 and 2)
+## 14. Built so far (phases 0 to 3)
 
 ### Phase 0, in this repo
 
@@ -419,8 +419,18 @@ Differences from the plan above:
 2. `python scripts/game_replay_phase0.py migrate --apply`
 3. Deploy the code. **The migration must come first**: the result INSERT and
    every play-by-play reader name `game_results.play_by_play_z`.
-4. `seed-logos --apply`, `backfill-pbp --apply`, `assign-jerseys --apply`
-   (any order; each is a dry run without `--apply`).
+4. `seed-logos --apply`, `backfill-pbp --apply`, `assign-jerseys --apply`,
+   `slim-boxscores --apply` (any order; each is a dry run without `--apply`).
+
+`slim-boxscores` handles rows stored before the boxscore change (all of
+season 1). It moves the copy of the action list that sits inside
+`boxscore_json` to a new column, `play_by_play_archive_z`, compressed, and
+rewrites the boxscore without it. **No endpoint reads the archive column**, so
+archived games show exactly what they showed before: no play-by-play, no
+linescore, the same batting and pitching lines. Each row is verified before it
+is written. Checked on the rehearsal database: an archived-style game returned
+byte-identical boxscore, raw and v2 play-by-play output before and after, and
+its boxscore went from 803 KB to 21 KB plus a 52 KB archive.
 
 ### Phase 1, in the engine (`D:\BBall\BaseballGameV5`)
 
@@ -479,6 +489,58 @@ has no stored play-by-play (never stored, or pruned by the archive); 404
   falls back to the call, and runner detail is absent.
 - Sizes on the rehearsal database: manifest 26 KB in 82 ms, a view 8 KB in 26 ms.
 
+### Phase 3, in this repo
+
+| Piece | Where |
+|---|---|
+| Field choreographer: balls in play, steals, pickoffs | `services/replay_field.py` |
+| Wired into the view (`field_tracks`, `field`) | `services/replay_view.py` |
+| Tests | `tests/test_replay_view.py` |
+
+Every field beat now carries `field_tracks`:
+
+```text
+{ duration_ms,
+  players: [ { player_id, role, keyframes: [ { t_ms, x, y, state } ] } ],
+  ball:    [ { kind, from_ms, to_ms, from: [x,y,z], to: [x,y,z], vz0, gravity } ],
+  anchors: [ { t_ms, label, base?, runner_id?, player_id? } ] }
+```
+
+- Feet, home plate at the origin, +y to centre field, +x to the first-base
+  side. Milliseconds from contact. The view's `field` block gives the bases,
+  mound, fence and standing positions so the renderer can draw the park.
+- `players` is all nine fielders plus the batter and every runner. Roles are
+  the fielding position, `batter` or `runner`. States: `ready`, `run`, `field`,
+  `throw`, `catch`, `error`, `slide`, `safe`, `out`, `score`.
+- `ball` segments are parabolas (`z = z0 + vz0*t - gravity*t^2/2`) or, with
+  `gravity: 0`, straight rolls. Kinds: `hit_air`, `hit_ground`, `throw`,
+  `carry`, `loose`, `pitch`. Between segments the ball rests where the last
+  one ended.
+- `anchors` mark contact, catch, fielded, throw, out, safe, error, home_run.
+
+What is taken from the engine and what is fitted:
+
+- **Taken:** who fields the ball and when; each throw's thrower, receiver, base,
+  duration and result; where every runner ends up; tag-ups.
+- **Invented:** the landing spot inside the recorded zone (shared with the
+  display stats, so the distance shown is where the ball lands), fielders'
+  starting positions, routes.
+- **Fitted to the result:** a runner who is out reaches the base just after
+  the ball; a runner who is safe reaches it before. A safe runner finishes by
+  the time the defence has the ball under control.
+- **Steals:** the throw goes to whoever normally covers the base being stolen.
+  The engine records the fielder at the base the runner left.
+- Engine times that are not believable are replaced by an estimate (it reports
+  a 999-second throw for a fielder with no arm strength).
+- Games stored before the engine emitted play events have `field_tracks: null`.
+
+Tests assert, over every field beat of the fixture game: all nine fielders
+present, times in order, the ball in one place at a time, every runner ending
+where the record says, outs arriving after the ball and safes before it, a
+caught fly meeting the fielder's glove at the catch, a home run clearing the
+fence. On the rehearsal database all 75 views of a game built, averaging 8 KB
+and 22 ms, with tracks on all 65 field beats.
+
 ### Engine bug fixes (2026-12-06, change outcomes)
 
 Asked for after the findings below. Unlike the phase 1 edits, these change
@@ -522,3 +584,11 @@ need another look.
 3. **A steal attempt can be followed by a pitch in the same action** (rare,
    not changed): the action carries `Is_StealAttempt` and a pitch result
    together. The view shows it as two beats.
+4. **A caught fly ball does not always retire the batter. Not changed, needs a
+   decision.** On a fly with a long hang time the engine has already moved the
+   batter off home before the catch, then looks for "the runner at home" to
+   call out and finds nobody. In 120 seeded games this happened on 50 of 1,618
+   caught flies. In 47 the batter was thrown out at a base afterwards anyway;
+   in 3 he ended up safe on second after his fly ball was caught. The fix is
+   one lookup in `defense.py` (find the batter by where he started), but it
+   changes outcomes, so it was not made without being asked.

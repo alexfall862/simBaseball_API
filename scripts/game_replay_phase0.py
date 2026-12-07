@@ -8,6 +8,7 @@ Targets $DATABASE_URL (falls back to .env). Every step is a dry run unless
   python scripts/game_replay_phase0.py seed-logos [--apply] [--overwrite]
   python scripts/game_replay_phase0.py backfill-pbp [--apply] [--batch 200]
   python scripts/game_replay_phase0.py assign-jerseys [--apply]
+  python scripts/game_replay_phase0.py slim-boxscores [--apply] [--batch 20]
 
 Order: migrate, then deploy the code, then the other three in any order.
 
@@ -21,6 +22,15 @@ Order: migrate, then deploy the code, then the other three in any order.
                   and compared before the text is cleared.
   assign-jerseys  gives every rostered player a jersey number
                   (services.jersey_numbers.reconcile_jersey_numbers).
+  slim-boxscores  older rows carry a full copy of the game's action list
+                  inside boxscore_json (stats.playbyplay, ~800 KB a game).
+                  Moves that copy, compressed, to play_by_play_archive_z and
+                  rewrites boxscore_json without it. Nothing reads the archive
+                  column and readers of boxscore_json only use stats.batting /
+                  stats.fielding, so what the interface shows is unchanged.
+                  Each row is verified before it is written: the archive
+                  decodes to the same list, and the slim boxscore equals the
+                  old one with only that key removed.
 """
 import argparse
 import json
@@ -221,16 +231,79 @@ def cmd_assign_jerseys(conn, args):
             print("dry run: nothing changed (add --apply)")
 
 
+# ---------------------------------------------------------- slim-boxscores
+def cmd_slim_boxscores(conn, args):
+    from services.pbp_codec import decode_blob, encode_pbp, split_boxscore
+
+    cur = conn.cursor()
+    if not has_column(cur, "game_results", "play_by_play_archive_z"):
+        sys.exit("game_results.play_by_play_archive_z is missing: run migrate first")
+    # JSON_CONTAINS_PATH is evaluated server-side, so only rows that still
+    # carry the copy are ever fetched.
+    where = ("boxscore_json IS NOT NULL "
+             "AND JSON_CONTAINS_PATH(boxscore_json, 'one', '$.stats.playbyplay')")
+    cur.execute(f"SELECT COUNT(*), COALESCE(SUM(LENGTH(boxscore_json)), 0) FROM game_results WHERE {where}")
+    total, size = cur.fetchone()
+    print(f"boxscores carrying a play-by-play copy: {total} ({int(size) / 1048576:.1f} MB)")
+    if not args.apply or not total:
+        print("dry run: nothing changed (add --apply)" if total else "nothing to do")
+        return
+    batch = min(args.batch, 50)
+    done = skipped = 0
+    before = after_box = after_arch = 0
+    last = 0
+    while True:
+        cur.execute(f"SELECT game_id, boxscore_json, play_by_play_archive_z FROM game_results "
+                    f"WHERE {where} AND game_id > %s ORDER BY game_id LIMIT %s", (last, batch))
+        rows = cur.fetchall()
+        if not rows:
+            break
+        for game_id, text, existing in rows:
+            last = game_id
+            try:
+                box = json.loads(text) if isinstance(text, (str, bytes, bytearray)) else text
+                slim, actions = split_boxscore(box)
+                # The slim boxscore must be the old one minus exactly that key.
+                check = json.loads(json.dumps(slim))
+                check["stats"]["playbyplay"] = box["stats"]["playbyplay"]
+                if check != box:
+                    raise ValueError("slim boxscore does not match the original")
+                blob = encode_pbp(actions) if actions else None
+                if blob is not None and decode_blob(blob) != actions:
+                    raise ValueError("archive round-trip mismatch")
+                if existing and blob is not None and decode_blob(existing) != actions:
+                    raise ValueError("an archive copy already exists and differs")
+                slim_text = json.dumps(slim)
+            except Exception as e:
+                skipped += 1
+                print(f"  skipped game {game_id}: {e}")
+                continue
+            cur.execute("UPDATE game_results SET boxscore_json = %s, "
+                        "play_by_play_archive_z = COALESCE(%s, play_by_play_archive_z) "
+                        "WHERE game_id = %s", (slim_text, blob, game_id))
+            done += 1
+            before += len(text)
+            after_box += len(slim_text)
+            after_arch += len(blob or b"")
+        print(f"  {done} slimmed, {skipped} skipped")
+    print(f"done: {done} rows, {before / 1048576:.1f} MB -> "
+          f"{after_box / 1048576:.1f} MB boxscores + {after_arch / 1048576:.1f} MB archive; "
+          f"{skipped} left as they were")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["check", "migrate", "seed-logos", "backfill-pbp", "assign-jerseys"])
+    ap.add_argument("command", choices=["check", "migrate", "seed-logos", "backfill-pbp",
+                                        "assign-jerseys", "slim-boxscores"])
     ap.add_argument("--apply", action="store_true", help="make the change (default is a dry run)")
     ap.add_argument("--overwrite", action="store_true", help="seed-logos: replace logo_url values already set")
-    ap.add_argument("--batch", type=int, default=200, help="backfill-pbp: rows per batch")
+    ap.add_argument("--batch", type=int, default=200,
+                    help="rows per batch (backfill-pbp; slim-boxscores uses at most 50)")
     args = ap.parse_args()
     conn = connect()
     {"check": cmd_check, "migrate": cmd_migrate, "seed-logos": cmd_seed_logos,
-     "backfill-pbp": cmd_backfill_pbp, "assign-jerseys": cmd_assign_jerseys}[args.command](conn, args)
+     "backfill-pbp": cmd_backfill_pbp, "assign-jerseys": cmd_assign_jerseys,
+     "slim-boxscores": cmd_slim_boxscores}[args.command](conn, args)
 
 
 if __name__ == "__main__":

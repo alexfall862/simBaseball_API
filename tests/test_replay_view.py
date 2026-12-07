@@ -236,7 +236,7 @@ def test_view_beats_are_consistent():
                     display = beat["in_play"]["display"]
                     assert display["exit_velocity_mph"] and display["distance_ft"]
                     assert beat["in_play"]["events"]            # recorded by the engine
-                    assert beat["field_tracks"] is None         # phase 3
+                    assert beat["field_tracks"]["players"]
             if beat["kind"] in ("steal", "pickoff"):
                 assert beat["attempt"]["runner_id"] in people
                 assert beat["attempt"]["from_base"] in (1, 2, 3)
@@ -288,6 +288,197 @@ def test_intentional_walk_and_same_action_steal_and_pitch():
     assert views[1]["beats"][1]["count_after"] == {"balls": 1, "strikes": 0}
 
 
+# --------------------------------------------------------------------------- #
+# Field view
+# --------------------------------------------------------------------------- #
+
+def _field_beats():
+    for view in _all_views():
+        for beat in view["beats"]:
+            if beat.get("field_tracks"):
+                yield view, beat
+
+
+def _last(track):
+    return track["keyframes"][-1]
+
+
+def _near(frame, point, tol=0.2):
+    return abs(frame["x"] - point[0]) <= tol and abs(frame["y"] - point[1]) <= tol
+
+
+def test_every_field_beat_has_sane_tracks():
+    count = 0
+    for view, beat in _field_beats():
+        count += 1
+        tracks = beat["field_tracks"]
+        assert 1500 < tracks["duration_ms"] < 20000, (beat["text"], tracks["duration_ms"])
+        ids = [p["player_id"] for p in tracks["players"] if p["role"] not in ("runner", "batter")]
+        assert len(ids) == len(set(ids)) == 9            # the whole defence, once each
+        for player in tracks["players"]:
+            times = [k["t_ms"] for k in player["keyframes"]]
+            assert times == sorted(times) and times[0] == 0
+            assert times[-1] <= tracks["duration_ms"]
+            for k in player["keyframes"]:
+                assert abs(k["x"]) < 520 and -40 < k["y"] < 520
+        previous_end = 0
+        for seg in tracks["ball"]:
+            assert seg["from_ms"] >= previous_end and seg["to_ms"] > seg["from_ms"]
+            previous_end = seg["to_ms"]
+        anchor_times = [a["t_ms"] for a in tracks["anchors"]]
+        assert anchor_times == sorted(anchor_times)
+    assert count > 50
+    # No field beat failed to build.
+    for view in _all_views():
+        for beat in view["beats"]:
+            if "in_play" in beat or beat["kind"] in ("steal", "pickoff"):
+                assert beat["field_tracks"] is not None, (view["matchup"]["n"], beat["text"])
+
+
+def test_runners_end_where_the_record_says():
+    from services.replay_field import BASES
+    checked = 0
+    for view, beat in _field_beats():
+        runners = {p["player_id"]: p for p in beat["field_tracks"]["players"]
+                   if p["role"] in ("runner", "batter")}
+        for move in beat["runner_moves"]:
+            track = runners.get(move["runner_id"])
+            assert track is not None, beat["text"]
+            end = _last(track)
+            if move["out"]:
+                assert end["state"] == "out", (beat["text"], move, end)
+            elif move["to"] == 4:
+                assert end["state"] == "score" and _near(end, BASES[4]), (beat["text"], move, end)
+            elif move["to"] in (1, 2, 3):
+                assert _near(end, BASES[move["to"]]), (beat["text"], move, end)
+                assert end["state"] in ("safe", "ready"), (beat["text"], move, end)
+            checked += 1
+    assert checked > 80
+
+
+def test_outs_and_safes_agree_with_ball_timing():
+    """A runner thrown out reaches the base after the ball; a runner who beat
+    a throw reaches it before."""
+    from services.replay_field import BASES
+    outs = safes = 0
+    for view, beat in _field_beats():
+        tracks = beat["field_tracks"]
+        runners = {p["player_id"]: p for p in tracks["players"] if p["role"] in ("runner", "batter")}
+        for anchor in tracks["anchors"]:
+            runner = runners.get(anchor.get("runner_id"))
+            if runner is None or anchor["label"] not in ("out", "safe"):
+                continue
+            arrival = _last(runner)["t_ms"]
+            if not _near(_last(runner), BASES[anchor["base"]]):
+                # The engine can record a throw at a batter already out on the
+                # catch; he is shown out where he was caught, not at that base.
+                continue
+            if anchor["label"] == "out" and _last(runner)["state"] == "out":
+                assert arrival >= anchor["t_ms"], (beat["text"], anchor, _last(runner))
+                outs += 1
+            elif anchor["label"] == "safe":
+                assert arrival <= anchor["t_ms"], (beat["text"], anchor, _last(runner))
+                safes += 1
+    assert outs > 20
+
+
+def test_caught_fly_and_home_run_ball_paths():
+    from services.replay_display import fence_distance_ft
+    import math
+    catches = homers = 0
+    for view, beat in _field_beats():
+        if "in_play" not in beat:
+            continue
+        tracks, events = beat["field_tracks"], beat["in_play"]["events"]
+        first_seg = tracks["ball"][0]
+        if events[0]["type"] == "home_run":
+            x, y = first_seg["to"][0], first_seg["to"][1]
+            angle = math.degrees(math.atan2(x, y))
+            assert math.hypot(x, y) > fence_distance_ft(angle)
+            homers += 1
+        elif events[0]["type"] == "catch" and events[0]["result"] == "out":
+            fielder = next(p for p in tracks["players"]
+                           if p["player_id"] == events[0]["fielder"]["player_id"]
+                           and p["role"] not in ("runner", "batter"))
+            caught_at = next(k for k in fielder["keyframes"] if k["state"] == "catch")
+            assert _near(caught_at, first_seg["to"][:2]) and caught_at["t_ms"] == first_seg["to_ms"]
+            assert first_seg["to"][2] > 0           # caught in the air, not off the grass
+            catches += 1
+        assert first_seg["from"][:2] == [0.0, 0.0]
+        throws = sum(1 for e in events if e["type"] == "throw")
+        assert sum(1 for s in tracks["ball"] if s["kind"] in ("throw", "carry")) >= throws
+    assert catches > 5 and homers > 0
+
+
+def test_unbelievable_engine_times_do_not_stretch_the_play():
+    from services.replay_field import build_in_play_tracks
+    defense = {"pitcher": 1, "catcher": 2, "firstbase": 3, "secondbase": 4, "shortstop": 5,
+               "thirdbase": 6, "leftfield": 7, "centerfield": 8, "rightfield": 9}
+    tracks = build_in_play_tracks(
+        game_id=1, action_id=1, defense=defense, batter_id=20, batter_side="R",
+        trajectory="ground", depth="catcher", spray_angle_deg=5.0, distance_ft=12.0,
+        home_to_first_s=4.3, fielder_id=2,
+        events=[{"seq": 0, "type": "fielded", "t": 3.6, "fielder": {"player_id": 2, "position": "catcher"}},
+                {"seq": 1, "type": "throw", "t": 3.6, "fielder": {"player_id": 2, "position": "catcher"},
+                 "to_fielder": {"player_id": 3, "position": "firstbase"}, "base": 1, "runner_id": 20,
+                 "throw_time": 999.0, "is_force": True, "result": "out"}],
+        timing={"ball_travel": 1.5, "field_time": 3.6, "retrieval_time": 0.8},
+        runner_moves=[{"runner_id": 20, "from": 0, "to": None, "out": True, "scored": False}])
+    assert tracks["duration_ms"] < 8000
+    # Nothing to build from: no tracks, no error.
+    assert build_in_play_tracks(
+        game_id=1, action_id=1, defense=defense, batter_id=20, batter_side="R",
+        trajectory="ground", depth="catcher", spray_angle_deg=5.0, distance_ft=12.0,
+        home_to_first_s=4.3, fielder_id=2, events=None, timing=None, runner_moves=None) is None
+
+
+def test_steal_and_pickoff_tracks():
+    from services.replay_field import BASES, build_attempt_tracks
+    defense = {"pitcher": 1, "catcher": 2, "firstbase": 3, "secondbase": 4, "shortstop": 5,
+               "thirdbase": 6, "leftfield": 7, "centerfield": 8, "rightfield": 9}
+
+    def build(kind, result, move, from_base=1):
+        return build_attempt_tracks(
+            game_id=1, action_id=7, defense=defense, batter_id=20, batter_side="L",
+            attempt={"type": kind, "runner_id": 30, "from_base": from_base, "result": result,
+                     "receiver": {"player_id": 3, "position": "firstbase"}},
+            runner_moves=[move])
+
+    def runner(tracks):
+        return next(p for p in tracks["players"] if p["player_id"] == 30)
+
+    def anchor(tracks, label):
+        return next(a for a in tracks["anchors"] if a["label"] == label)
+
+    stolen = build("steal", "stolen_base", {"runner_id": 30, "from": 1, "to": 2, "out": False})
+    end = _last(runner(stolen))
+    assert end["state"] == "safe" and _near(end, BASES[2])
+    assert end["t_ms"] < anchor(stolen, "safe")["t_ms"]
+    assert [s["kind"] for s in stolen["ball"]] == ["pitch", "throw"]
+
+    caught = build("steal", "caught_stealing", {"runner_id": 30, "from": 1, "to": None, "out": True})
+    end = _last(runner(caught))
+    assert end["state"] == "out" and _near(end, BASES[2])
+    assert end["t_ms"] > anchor(caught, "out")["t_ms"]
+
+    home = build("steal", "stolen_base", {"runner_id": 30, "from": 3, "to": 4, "out": False, "scored": True}, 3)
+    assert _last(runner(home))["state"] == "score"
+
+    back = build("pickoff", "unsuccessful_pickoff", {"runner_id": 30, "from": 1, "to": 1, "out": False})
+    end = _last(runner(back))
+    assert end["state"] == "safe" and _near(end, BASES[1])
+
+    picked = build("pickoff", "successful_pickoff", {"runner_id": 30, "from": 1, "to": None, "out": True})
+    assert _last(runner(picked))["state"] == "out"
+
+    wild = build("pickoff", "error_on_pickoff", {"runner_id": 30, "from": 1, "to": 2, "out": False})
+    assert _near(_last(runner(wild)), BASES[2])
+
+    # No runner recorded (games stored before the engine emitted it).
+    assert build_attempt_tracks(game_id=1, action_id=7, defense=defense, batter_id=20,
+                                batter_side="L", attempt={"type": "steal"}, runner_moves=None) is None
+
+
 def test_games_stored_before_the_replay_fields_still_build():
     """Old rows have no Viz, Play_Events, Runner_Moves or Pre_R*."""
     if not os.path.exists(OLD_SAMPLE):
@@ -304,6 +495,7 @@ def test_games_stored_before_the_replay_fields_still_build():
             if beat["kind"] == "pitch":
                 assert beat["pitch"]["location"] and beat["pitch"]["velocity_mph"]
             assert beat["runner_moves"] is None
+            assert beat.get("field_tracks") is None          # nothing to build them from
 
 
 if __name__ == "__main__":
