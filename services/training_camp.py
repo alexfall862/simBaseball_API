@@ -105,22 +105,28 @@ def focus_pot_columns(attr: str) -> List[str]:
 
 def replay_delta(prog_league_year_id: int, player_id: int, base_col: str, new_age: int,
                  natural_grade: Optional[str], effective_grade: Optional[str],
-                 cache) -> Optional[float]:
+                 cache, practice_steps: float = 0.0) -> Optional[float]:
     """
     Camp adjustment for one column: the end-season die for (year, player,
     column) evaluated at the effective grade minus the same die at the
     natural grade. None when the column was not progressed (no grade, or
     the age is outside the growth table).
+
+    ``practice_steps``: the fraction of a step in-season practice already
+    added to this die at end-season. Camp stacks on top of it, so both sides
+    of the difference carry it.
     """
-    from player_engine.player_progression import attr_uniform, sample_delta
+    from player_engine.player_progression import attr_uniform, shifted_delta
     if not natural_grade or not effective_grade:
         return None
-    p_nat = cache.get((natural_grade, int(new_age)))
-    p_eff = cache.get((effective_grade, int(new_age)))
-    if not p_nat or not p_eff:
+    if natural_grade not in _GRADE_INDEX or effective_grade not in _GRADE_INDEX:
         return None
     u = attr_uniform(prog_league_year_id, player_id, base_col)
-    return sample_delta(p_eff, new_age, u=u) - sample_delta(p_nat, new_age, u=u)
+    d_nat = shifted_delta(cache, natural_grade, new_age, u, practice_steps)
+    d_eff = shifted_delta(cache, effective_grade, new_age, u, practice_steps)
+    if d_nat is None or d_eff is None:
+        return None
+    return d_eff - d_nat
 
 
 def options(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -361,6 +367,10 @@ def apply_camp(conn, league_year_id: int, force: bool = False) -> Dict[str, Any]
             players[int(row["id"])] = dict(row)
 
     cache = load_growth_cache(conn)
+    # In-season practice already moved these dice a fraction of a step at
+    # end-season (services/familiarity); camp stacks on top of that.
+    from services.familiarity import practice_fractions
+    practice_by_player = practice_fractions(conn, prog_ly)
     applied: List[int] = []
     skipped: List[Dict[str, Any]] = []
     by_int: Dict[str, Dict[str, int]] = {}
@@ -384,7 +394,8 @@ def apply_camp(conn, league_year_id: int, force: bool = False) -> Dict[str, Any]
         for pot_col in cols:
             base_col = pot_col[:-4] + "_base"
             nat = p.get(pot_col)
-            d = replay_delta(prog_ly, pid, base_col, new_age, nat, shift_grade(nat, steps), cache)
+            d = replay_delta(prog_ly, pid, base_col, new_age, nat, shift_grade(nat, steps), cache,
+                             practice_by_player.get(pid, {}).get(f["attr"], 0.0))
             if d is None:
                 continue
             deltas[base_col] = round(d, 4)
@@ -420,6 +431,14 @@ def apply_camp(conn, league_year_id: int, force: bool = False) -> Dict[str, Any]
         "backfired": backfired_total, "no_effect": no_effect, "by_intensity": by_int,
         "skipped_detail": skipped[:200],
     }
+    # Position drills: the familiarity half of camp (one-shot, like the rest).
+    try:
+        from services.familiarity import apply_camp_drills
+        with conn.begin_nested():
+            summary["position_drills"] = apply_camp_drills(conn, ly)
+    except Exception as e:
+        log.exception("training camp %d: position drills failed", ly)
+        summary["position_drills_error"] = str(e)
     if applied:
         from services.progression_snapshots import take_snapshot
         summary["snapshot"] = take_snapshot(conn, ly, "post_camp", player_ids=applied)

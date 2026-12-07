@@ -506,6 +506,21 @@ def _assign_defense(conn, team_id: int,
     n_slots = len(positions)
     all_players = list(position_players.items())  # [(pid, p), ...]
 
+    # Positional familiarity: placement uses the defensive rating reduced by
+    # the player's familiarity offset at that position (0 when the dial is
+    # off), so the automatic plan does not put players where they would be
+    # penalised.
+    try:
+        from services.familiarity import payload_mods
+        _pen, fam_xp = payload_mods(conn, list(position_players), None)
+    except Exception:
+        logger.exception("default gameplan: familiarity unavailable for team %d", team_id)
+        fam_xp = {}
+
+    def _placed_rating(pid: int, p: Dict[str, Any], pos: str) -> float:
+        base = _safe_float(p.get(_POS_DEF_RATING_KEY[pos]))
+        return base * (1.0 + float((fam_xp.get(pid) or {}).get(pos, 0.0) or 0.0))
+
     # ------------------------------------------------------------------
     # Stage 1: select the starting N by best-position full rating.
     # ------------------------------------------------------------------
@@ -540,10 +555,9 @@ def _assign_defense(conn, team_id: int,
         pri_cost: List[List[float]] = [
             [0.0] * len(priority_positions) for _ in range(len(selected))
         ]
-        for i, (_, p) in enumerate(selected):
+        for i, (pid_i, p) in enumerate(selected):
             for j, pos in enumerate(priority_positions):
-                def_rating = _safe_float(p.get(_POS_DEF_RATING_KEY[pos]))
-                pri_cost[i][j] = -def_rating
+                pri_cost[i][j] = -_placed_rating(pid_i, p, pos)
 
         pri_assignment = _hungarian_min(pri_cost)
         for i, j in enumerate(pri_assignment):
@@ -566,10 +580,9 @@ def _assign_defense(conn, team_id: int,
         rem_cost: List[List[float]] = [
             [0.0] * n_rem_pos for _ in range(len(remaining_players))
         ]
-        for i, (_, p) in enumerate(remaining_players):
+        for i, (pid_i, p) in enumerate(remaining_players):
             for j, pos in enumerate(remaining_positions):
-                def_rating = _safe_float(p.get(_POS_DEF_RATING_KEY[pos]))
-                rem_cost[i][j] = -def_rating
+                rem_cost[i][j] = -_placed_rating(pid_i, p, pos)
         rem_assignment = _hungarian_min(rem_cost)
 
     defense_params = []

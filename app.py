@@ -301,6 +301,12 @@ def create_app(config_object=Config):
         app.logger.exception("Failed to register training_camp blueprint: %s", e)
 
     try:
+        from practice import practice_bp
+        app.register_blueprint(practice_bp, url_prefix="/api/v1")
+    except Exception as e:
+        app.logger.exception("Failed to register practice blueprint: %s", e)
+
+    try:
         from recruiting import recruiting_bp
         app.register_blueprint(recruiting_bp, url_prefix="/api/v1")
     except Exception as e:

@@ -515,6 +515,17 @@ def _count_pool(conn, org_id: int, level: int) -> int:
     """), {"lvl": level, "org": org_id}).scalar() or 0)
 
 
+def _seed_familiarity(conn, players: List[Dict[str, Any]], summary: Dict[str, Any], key: str) -> None:
+    """Synthetic positional experience for newly generated players
+    (services/familiarity). Never blocks class generation."""
+    try:
+        from services.familiarity import seed_amateurs
+        with conn.begin_nested():
+            summary[key] = seed_amateurs(conn, [int(p["id"]) for p in players])
+    except Exception:
+        log.exception("familiarity seeding failed for %d generated players", len(players))
+
+
 def generate_amateur_classes(conn, next_league_year_id: int,
                              next_league_year_val: int) -> Dict[str, Any]:
     """Refill the HS and INTAM pools to their configured sizes with new players."""
@@ -541,6 +552,7 @@ def generate_amateur_classes(conn, next_league_year_id: int,
             create_amateur_contract(conn, int(p["id"]), USHS_ORG_ID, HS_LEVEL,
                                     HS_YEARS, next_league_year_val)
         summary["hs_generated"] = len(players)
+        _seed_familiarity(conn, players, summary, "hs_familiarity_rows")
 
     if intam_need:
         players = generate_players(conn, intam_need, age=intam_age,
@@ -552,6 +564,7 @@ def generate_amateur_classes(conn, next_league_year_id: int,
             create_amateur_contract(conn, int(p["id"]), INTAM_ORG_ID, INTAM_LEVEL,
                                     years, next_league_year_val)
         summary["intam_generated"] = len(players)
+        _seed_familiarity(conn, players, summary, "intam_familiarity_rows")
 
     log.info("amateur classes: %s", summary)
     return summary
@@ -693,7 +706,9 @@ def topup_college_rosters(conn, league_year_id: int, league_year_val: int) -> Di
             create_amateur_contract(conn, int(p["id"]), org, COLLEGE_LEVEL,
                                     COLLEGE_YEARS, league_year_val)
     log.info("college floor top-up: %d walk-ons for %d programs", total, len(needs))
-    return {"generated_walkons": total, "programs_topped_up": len(needs)}
+    out = {"generated_walkons": total, "programs_topped_up": len(needs)}
+    _seed_familiarity(conn, players, out, "walkon_familiarity_rows")
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -114,10 +114,7 @@ def _get_player_column_categories():
     return _get_player_column_categories_raw(get_engine())
 
 from services.rotation import pick_starting_pitcher, get_rotation_pitcher_ids
-from services.defense_xp import (
-    compute_defensive_xp_mod_for_player,
-    compute_defensive_xp_mod_for_players,
-)
+from services.familiarity import payload_mods as familiarity_payload_mods
 from services.lineups import build_defense_and_lineup
 from services.pregame_injuries import roll_pregame_injuries_for_team
 import random
@@ -1633,7 +1630,7 @@ def build_team_game_side(
     
     # --- Bulk-load strategies, XP, player views, and stamina once ---
     strategies_by_player = _load_player_strategies_bulk(conn, player_ids, org_id=org_id)
-    xp_by_player = compute_defensive_xp_mod_for_players(conn, player_ids, league_level_id)
+    fam_by_player, xp_by_player = familiarity_payload_mods(conn, player_ids, league_level_id)
 
     # Team-level strategy + bullpen ordering
     team_strategy = _load_team_strategy(conn, team_id)
@@ -1667,8 +1664,10 @@ def build_team_game_side(
         strat = strategies_by_player.get(pid) or DEFAULT_PLAYER_STRATEGY
         ep.update(strat)
 
-        # Defensive XP modifiers
+        # Positional familiarity: penalty per position for the engine (0..1),
+        # and the same thing as a rating offset for the auto-lineup.
         ep["defensive_xp_mod"] = xp_by_player.get(pid, {pos: 0.0 for pos in POSITION_CODES})
+        ep["familiarity_penalty"] = fam_by_player.get(pid, {pos: 0.0 for pos in POSITION_CODES})
 
         players_by_id[pid] = ep
     # --- Pregame injuries (ephemeral, per-game only) ---
@@ -1832,6 +1831,9 @@ def build_team_game_side_from_cache(
         ep.update(strat)
 
         ep["defensive_xp_mod"] = cache.xp_mods.get(
+            pid, {pos: 0.0 for pos in POSITION_CODES}
+        )
+        ep["familiarity_penalty"] = cache.fam_penalties.get(
             pid, {pos: 0.0 for pos in POSITION_CODES}
         )
 
@@ -4213,6 +4215,24 @@ def build_week_payloads(
                         usage_count = record_subweek_position_usage_bulk(
                             conn, deferred["payloads"], deferred["league_year_id"],
                         )
+                    # Positional familiarity from innings played. A resim was
+                    # already credited by the original run. Isolated in a
+                    # savepoint: a failure here must not cost the stats above.
+                    if not deferred["is_resim"]:
+                        try:
+                            from services.familiarity import accrue_from_results
+                            with timed_stage("phase2_familiarity", **_p2):
+                                with conn.begin_nested():
+                                    fam_counts = accrue_from_results(
+                                        conn, deferred["results"], deferred["league_year_id"],
+                                        d_level, game_type_by_id=deferred["game_type_by_id"],
+                                    )
+                            logger.info("Level %d subweek '%s' familiarity: %s",
+                                        d_level, subweek, fam_counts)
+                        except Exception:
+                            logger.exception(
+                                "Familiarity accrual failed for level %d subweek '%s', continuing",
+                                d_level, subweek)
                     with timed_stage("phase2_stamina_injuries", **_p2):
                         drain_counts = _drain_stamina_and_persist_injuries(
                             conn, deferred["results"], deferred["league_year_id"],

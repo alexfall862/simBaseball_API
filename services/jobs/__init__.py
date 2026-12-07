@@ -630,6 +630,27 @@ def training_camp_apply_job(ctx: JobContext) -> Dict[str, Any]:
         return apply_camp(conn, int(ctx.params["league_year_id"]))
 
 
+@job("familiarity_backfill", title="Positional familiarity: one-time backfill", group="rollover", dangerous=True,
+     description="Seeds every player's positional familiarity from recorded fielding time, listed position "
+                 "or synthetic amateur experience. One-shot; with force it only fills players who have none.",
+     params={"force": {"type": "bool", "label": "Run again (fills only players without familiarity)", "default": False}})
+def familiarity_backfill_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.familiarity import backfill
+    with ctx.engine.begin() as conn:
+        return backfill(conn, force=bool(ctx.params.get("force")))
+
+
+@job("familiarity_practice_week", title="Positional familiarity: resolve a practice week", group="season",
+     description="Catch-up for a regular-season week whose in-season practice was not resolved. Advance week "
+                 "does this automatically; claimed per (league year, week), so a repeat is a no-op.",
+     params={"league_year_id": {"type": "int", "label": "League year ID"},
+             "week": {"type": "int", "label": "Season week"}})
+def familiarity_practice_week_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.familiarity import run_weekly_practice
+    with ctx.engine.begin() as conn:
+        return run_weekly_practice(conn, int(ctx.params["league_year_id"]), int(ctx.params["week"]))
+
+
 @job("phase_action", title="Phase action (start/end FA, draft, recruiting)", group="rollover",
      description="Runs one of the timestamp phase transitions.",
      params={"action": {"type": "str", "label": "Action",

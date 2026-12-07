@@ -66,6 +66,7 @@ export const AREAS = [
       { id: 'sandbox', title: 'Sandbox', load: () => import('./engine/sandbox.js') },
       { id: 'diagnostics', title: 'Progression Diagnostics', load: () => import('./engine/diagnostics.js') },
       { id: 'rating-config', title: 'Rating Config', load: () => import('./engine/rating-config.js') },
+      { id: 'familiarity', title: 'Positional Familiarity', load: () => import('./engine/familiarity.js') },
       { id: 'calibration', title: 'Weight Calibration', load: () => import('./engine/calibration.js') },
     ],
   },

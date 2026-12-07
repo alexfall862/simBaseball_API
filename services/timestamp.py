@@ -649,6 +649,17 @@ def end_regular_season(league_year_id: int, force: bool = False) -> Dict[str, An
         logger.exception("end_regular_season: post-progression snapshot failed")
         summary["snapshot_post_error"] = str(e)
 
+    # 2-fam. Positional familiarity decay for the season that just ended
+    #        (positions idle two or more seasons lose points). One-shot per
+    #        league year via familiarity_runs.
+    try:
+        from services.familiarity import apply_decay
+        with engine.begin() as conn:
+            summary["familiarity_decay"] = apply_decay(conn, league_year_id)
+    except Exception as e:
+        logger.exception("end_regular_season: familiarity decay failed")
+        summary["familiarity_decay_error"] = str(e)
+
     # 2a. New amateur classes (after the age bump so freshmen enter at the
     #     configured age): refill the HS and INTAM pools to their targets.
     try:
@@ -1072,6 +1083,28 @@ def start_new_season(league_year_id: int) -> Dict[str, Any]:
             )
         new_week1_gw_id = int(gw_row_new[0])
 
+    # 0b. Preseason training camp safety net. Camp (attribute focus and the
+    #     position drills) is checklist step 14; if it was not run, run it
+    #     now so a season never starts with the picks unresolved. apply_camp
+    #     is one-shot, so this is a no-op when the step was already done.
+    try:
+        from services.training_camp import camp_run, apply_camp
+        with engine.begin() as conn:
+            if camp_run(conn, league_year_id):
+                summary["training_camp"] = "already applied"
+            else:
+                camp_result = apply_camp(conn, league_year_id)
+                summary["training_camp"] = {
+                    "auto_applied": True,
+                    "applied": camp_result.get("applied"),
+                    "skipped": camp_result.get("skipped"),
+                    "position_drills": camp_result.get("position_drills"),
+                }
+                logger.info(f"start_new_season: training camp auto-applied: {summary['training_camp']}")
+    except Exception as e:
+        logger.exception("start_new_season: training camp auto-apply failed")
+        summary["training_camp_error"] = str(e)
+
     # 1. Year-start financial books for the NEW year (media payouts from the
     #    new year's media_total, signing bonuses for contracts signed this year).
     #    Previously this ran for the outgoing year, whose claim columns were
@@ -1385,6 +1418,26 @@ def advance_week(broadcast: bool = True) -> bool:
                     logger.info(f"Injury tick for week {current_week}: {healed} players healed")
             except Exception as e:
                 logger.exception(f"Injury tick failed for week {current_week}, continuing")
+
+            # In-season practice for the completed week: one week of credit
+            # on each player's practice attribute and practice position
+            # (services/familiarity). Regular-season weeks only; claimed per
+            # (league year, week) so it can't be double-applied.
+            if weeks_in_season is not None and 1 <= current_week <= weeks_in_season:
+                try:
+                    from sqlalchemy import text as _text_fp
+                    from services.familiarity import run_weekly_practice
+                    with engine.begin() as fam_conn:
+                        off = fam_conn.execute(_text_fp(
+                            "SELECT is_offseason FROM timestamp_state WHERE id = 1")).scalar()
+                        ly_fp = fam_conn.execute(_text_fp(
+                            "SELECT id FROM league_years WHERE league_year = :yr"),
+                            {"yr": league_year}).scalar()
+                        if ly_fp and not off:
+                            practice_result = run_weekly_practice(fam_conn, int(ly_fp), int(current_week))
+                            logger.info(f"Weekly practice for week {current_week}: {practice_result}")
+                except Exception:
+                    logger.exception(f"Weekly practice failed for week {current_week}, continuing")
 
             # Run financial books for the completed week — regular season
             # only. Salary is pro-rated over weeks_in_season; postseason

@@ -366,7 +366,6 @@ def _build_allstar_side(
         POSITION_CODES,
     )
     from services.stamina import get_effective_stamina_bulk
-    from services.defense_xp import compute_defensive_xp_mod_for_players
 
     player_ids = [p["player_id"] for p in roster]
 
@@ -393,8 +392,8 @@ def _build_allstar_side(
     # Strategies
     strategies_by_player = _load_player_strategies_bulk(conn, player_ids, org_id=primary_org)
 
-    # Defensive XP
-    xp_by_player = compute_defensive_xp_mod_for_players(conn, player_ids, league_level)
+    # Positional familiarity is not applied in the All-Star game (exhibition).
+    xp_by_player: Dict[int, Dict[str, float]] = {}
 
     players_by_id: Dict[int, Dict] = {}
     for pid in player_ids:
@@ -425,6 +424,7 @@ def _build_allstar_side(
 
         # Defensive XP
         ep["defensive_xp_mod"] = xp_by_player.get(pid, {pos: 0.0 for pos in POSITION_CODES})
+        ep["familiarity_penalty"] = {pos: 0.0 for pos in POSITION_CODES}
 
         players_by_id[pid] = ep
 

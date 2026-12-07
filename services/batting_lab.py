@@ -93,6 +93,7 @@ def _make_batter(pid: int, tier_value: int, bat_hand: str = "R") -> Dict[str, An
         "pitch4_name": None, "pitch5_name": None,
         "stamina": 100,
         "defensive_xp_mod": {pos: 0.0 for pos in POSITION_CODES},
+        "familiarity_penalty": {pos: 0.0 for pos in POSITION_CODES},
     }
     for attr in _BATTER_BASE_ATTRS:
         p[attr] = tier_value
@@ -127,6 +128,7 @@ def _make_pitcher(pid: int, tier_value: int, pitch_hand: str = "R") -> Dict[str,
         "pitch5_name": None,
         "stamina": 100,
         "defensive_xp_mod": {pos: 0.0 for pos in POSITION_CODES},
+        "familiarity_penalty": {pos: 0.0 for pos in POSITION_CODES},
     }
     for attr in _PITCHER_BASE_ATTRS:
         p[attr] = tier_value

@@ -52,6 +52,7 @@ class WeekCache:
     player_rows: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     strategy_rows_by_player: Dict[int, List[Dict[str, Any]]] = field(default_factory=dict)
     xp_mods: Dict[int, Dict[str, float]] = field(default_factory=dict)
+    fam_penalties: Dict[int, Dict[str, float]] = field(default_factory=dict)
     pitch_hands: Dict[int, str] = field(default_factory=dict)
     position_weights: Any = None
 
@@ -107,6 +108,7 @@ class SubweekCache:
     stamina: Dict[int, int] = field(default_factory=dict)
     strategy_rows_by_player: Dict[int, List[Dict[str, Any]]] = field(default_factory=dict)
     xp_mods: Dict[int, Dict[str, float]] = field(default_factory=dict)
+    fam_penalties: Dict[int, Dict[str, float]] = field(default_factory=dict)
     pitch_hands: Dict[int, str] = field(default_factory=dict)
     position_weights: Any = None
     all_player_ids: Set[int] = field(default_factory=set)
@@ -141,6 +143,7 @@ class SubweekCache:
             player_rows={p: wc.player_rows[p] for p in scoped_pids if p in wc.player_rows},
             strategy_rows_by_player={p: wc.strategy_rows_by_player[p] for p in scoped_pids if p in wc.strategy_rows_by_player},
             xp_mods={p: wc.xp_mods[p] for p in scoped_pids if p in wc.xp_mods},
+            fam_penalties={p: wc.fam_penalties[p] for p in scoped_pids if p in wc.fam_penalties},
             pitch_hands={p: wc.pitch_hands[p] for p in scoped_pids if p in wc.pitch_hands},
             position_weights=wc.position_weights,
             all_player_ids=scoped_pids,
@@ -164,6 +167,7 @@ class SubweekCache:
             player_rows=wc.player_rows,
             strategy_rows_by_player=wc.strategy_rows_by_player,
             xp_mods=wc.xp_mods,
+            fam_penalties=wc.fam_penalties,
             pitch_hands=wc.pitch_hands,
             position_weights=wc.position_weights,
             all_player_ids=wc.all_player_ids,
@@ -197,7 +201,7 @@ def load_week_cache(
         _get_roster_tables,
         DEFAULT_PLAYER_STRATEGY,
     )
-    from services.defense_xp import compute_defensive_xp_mod_for_players
+    from services.familiarity import payload_mods as familiarity_payload_mods
 
     wc = WeekCache()
     unique_team_ids = list(set(int(t) for t in team_ids))
@@ -315,7 +319,9 @@ def load_week_cache(
     # ---------------------------------------------------------------
     # 5) Defensive XP mods (bulk — 2 queries)
     # ---------------------------------------------------------------
-    wc.xp_mods = compute_defensive_xp_mod_for_players(
+    # Positional familiarity: each player is judged against his own level's
+    # ready line, so one cache serves a week with several levels.
+    wc.fam_penalties, wc.xp_mods = familiarity_payload_mods(
         conn, all_pids, league_level_id
     )
 

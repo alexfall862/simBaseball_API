@@ -2790,6 +2790,88 @@ def admin_training_camp_apply():
         return jsonify(ok=False, error=str(e)), 500
 
 
+# ---------------------------------------------------------------------------
+# Positional familiarity (services/familiarity.py)
+# ---------------------------------------------------------------------------
+
+@admin_bp.get("/familiarity/config")
+def admin_familiarity_config():
+    """Intensity dial, level lines / caps and the fixed tables."""
+    from services.familiarity import admin_config
+    return _prog_call(admin_config)
+
+
+@admin_bp.put("/familiarity/config")
+def admin_familiarity_config_set():
+    """Body: {intensity?, practice_share?, camp_points?, lineup_weight?,
+    practice_attr_steps?, levels?: [{level, ready_line?, cap?, season_games?,
+    intensity_override?}]}. Takes effect on the next simulated week."""
+    guard = _require_admin()
+    if guard:
+        return guard
+    from db import get_engine
+    from services.familiarity import set_admin_config
+    try:
+        with get_engine().begin() as conn:
+            out = set_admin_config(conn, request.get_json(silent=True) or {})
+        return jsonify(ok=True, **out)
+    except (ValueError, KeyError, TypeError) as e:
+        return jsonify(ok=False, error=str(e)), 400
+    except Exception as e:
+        logging.exception("familiarity config update failed")
+        return jsonify(ok=False, error=str(e)), 500
+
+
+@admin_bp.get("/familiarity/status")
+def admin_familiarity_status():
+    """Which resolution steps have run (backfill, weekly practice with gaps,
+    camp drills, decay) and how many players carry familiarity."""
+    from services.familiarity import admin_status
+    return _prog_call(admin_status, request.args.get("league_year_id", type=int))
+
+
+@admin_bp.post("/familiarity/backfill")
+def admin_familiarity_backfill():
+    """One-time seeding of every player's familiarity. Body: {force?}. With
+    force it runs again but only fills players who have no rows."""
+    guard = _require_admin()
+    if guard:
+        return guard
+    from db import get_engine
+    from services.familiarity import backfill
+    body = request.get_json(silent=True) or {}
+    try:
+        with get_engine().begin() as conn:
+            out = backfill(conn, force=bool(body.get("force")))
+        return jsonify(ok=True, **out)
+    except ValueError as e:
+        return jsonify(ok=False, error=str(e)), 400
+    except Exception as e:
+        logging.exception("familiarity backfill failed")
+        return jsonify(ok=False, error=str(e)), 500
+
+
+@admin_bp.post("/familiarity/practice-week")
+def admin_familiarity_practice_week():
+    """Catch-up for a regular-season week whose practice was not resolved
+    (advance_week does this automatically). Body: {league_year_id, week}."""
+    guard = _require_admin()
+    if guard:
+        return guard
+    from db import get_engine
+    from services.familiarity import run_weekly_practice
+    body = request.get_json(silent=True) or {}
+    try:
+        with get_engine().begin() as conn:
+            out = run_weekly_practice(conn, int(body["league_year_id"]), int(body["week"]))
+        return jsonify(ok=True, **out)
+    except (ValueError, KeyError, TypeError) as e:
+        return jsonify(ok=False, error=f"league_year_id and week are required: {e}"), 400
+    except Exception as e:
+        logging.exception("familiarity practice week failed")
+        return jsonify(ok=False, error=str(e)), 500
+
+
 @admin_bp.get("/analytics/stamina-overview")
 def admin_stamina_overview():
     guard = _require_admin()
@@ -4687,10 +4769,20 @@ def _build_offseason_checklist(conn, league_year_id: int) -> dict:
         except Exception:
             return None, ("training_camp_focus table missing: apply "
                           "migrations/season2_progression_camp.sql."), None
-        return False, (f"{pending} focus skill(s) set for {next_year}. Run after free agency, trades and "
-                       "the draft are settled and before opening day: it replays this offseason's "
-                       "progression dice at the camp grade for each focus skill and locks focus for "
-                       f"{next_year}."), {"pending_focus": pending}
+        try:
+            drills = int(conn.execute(sa_text(
+                "SELECT COUNT(*) FROM player_practice WHERE league_year_id = :id "
+                "AND camp_position IS NOT NULL"), {"id": next_ly_id}).scalar() or 0)
+        except Exception:
+            drills = None
+        drill_txt = ("position drills unavailable (apply migrations/season2_position_familiarity.sql)"
+                     if drills is None else f"{drills} position drill(s)")
+        return False, (f"{pending} focus skill(s) and {drill_txt} set for {next_year}. Run after free "
+                       "agency, trades and the draft are settled and before opening day: it replays this "
+                       "offseason's progression dice at the camp grade for each focus skill, grants the "
+                       f"position drills and locks both for {next_year}. If this step is skipped, Start "
+                       "New Season runs it automatically."), {
+            "pending_focus": pending, "pending_position_drills": drills}
 
     # ---- 15. Start new season ----
     def s_start_new():

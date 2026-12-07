@@ -37,6 +37,9 @@ log = logging.getLogger(__name__)
 YOUNG_FLOOR_AGE = 19
 YOUNG_FLOOR = -1.0
 
+GRADE_LADDER = ["N", "F", "D-", "D", "D+", "C-", "C", "C+", "B-", "B", "B+", "A-", "A", "A+"]
+_GRADE_INDEX = {g: i for i, g in enumerate(GRADE_LADDER)}
+
 GrowthParams = Tuple[float, float, float]          # (min, mode, max)
 GrowthCache = Dict[Tuple[str, int], GrowthParams]
 
@@ -96,6 +99,32 @@ def sample_delta(params: GrowthParams, age: int, rng=random, u: Optional[float] 
     return delta
 
 
+def shifted_delta(cache: GrowthCache, grade: Optional[str], age: int, u: float,
+                  shift: float = 0.0) -> Optional[float]:
+    """One die ``u`` evaluated ``shift`` steps along the grade ladder from
+    ``grade`` (clamped at both ends). A fractional shift interpolates between
+    the two neighbouring grades' results for the same die, so in-season
+    practice (a fraction of a step) and camp (whole steps) can stack on one
+    roll. None when the grade or the age has no growth row."""
+    if not grade or grade not in _GRADE_INDEX:
+        return None
+    top = len(GRADE_LADDER) - 1
+    pos = max(0.0, min(float(top), _GRADE_INDEX[grade] + float(shift)))
+    lo = int(math.floor(pos))
+    hi = min(top, lo + 1)
+    p_lo = cache.get((GRADE_LADDER[lo], int(age)))
+    if not p_lo:
+        return None
+    d_lo = sample_delta(p_lo, age, u=u)
+    frac = pos - lo
+    if frac <= 1e-9:
+        return d_lo
+    p_hi = cache.get((GRADE_LADDER[hi], int(age)))
+    if not p_hi:
+        return d_lo
+    return d_lo + frac * (sample_delta(p_hi, age, u=u) - d_lo)
+
+
 def _confine(value):
     """Round a base value to the nearest integer (display value)."""
     return int(round(value, 0))
@@ -108,11 +137,26 @@ def pitch_ovr(sub_bases) -> float:
 
 def _progress_row(player, new_age: int, cache: GrowthCache,
                   league_year_id: Optional[int] = None,
-                  rng=random) -> Dict[str, Any]:
+                  rng=random,
+                  practice: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
     """Compute the UPDATE map for one player (age already incremented).
-    With ``league_year_id`` every die is seeded (``attr_uniform``)."""
+    With ``league_year_id`` every die is seeded (``attr_uniform``).
+
+    ``practice``: {ability or pitch slot: grade steps} earned by in-season
+    attribute practice. Only that attribute's own die is evaluated further up
+    the ladder; no other attribute is affected and nothing is rerolled."""
     updates: Dict[str, Any] = {"age": new_age}
     pid = int(player["id"])
+    practice = practice or {}
+
+    def delta_for(base_col: str, grade: str, params: GrowthParams, steps: float) -> float:
+        u = die(base_col)
+        if steps <= 0:
+            return sample_delta(params, new_age, rng, u)
+        if u is None:
+            u = rng.random()
+        d = shifted_delta(cache, grade, new_age, u, steps)
+        return d if d is not None else sample_delta(params, new_age, u=u)
 
     def grade_for(pot_col: str) -> Optional[str]:
         g = player[pot_col]
@@ -131,7 +175,7 @@ def _progress_row(player, new_age: int, cache: GrowthCache,
         if not params:
             continue
         current = player[base_col] or 0.0
-        updates[base_col] = current + sample_delta(params, new_age, rng, die(base_col))
+        updates[base_col] = current + delta_for(base_col, grade, params, practice.get(ability, 0.0))
 
     for slot in PITCH_SLOTS:
         sub_displays = []
@@ -142,7 +186,7 @@ def _progress_row(player, new_age: int, cache: GrowthCache,
             grade = grade_for(pot_col)
             params = cache.get((grade, new_age)) if grade else None
             if params:
-                new_base = current + sample_delta(params, new_age, rng, die(base_col))
+                new_base = current + delta_for(base_col, grade, params, practice.get(slot, 0.0))
                 updates[base_col] = new_base
                 sub_displays.append(_confine(new_base))
             else:
@@ -190,7 +234,8 @@ def progress_all_players(conn, max_age: Optional[int] = None,
     (year, player, column) so the preseason camp can replay it; end-season
     always passes it, the manual admin endpoint does not.
 
-    Returns {"progressed", "aged_only", "seeded", "table_age_max"}.
+    Returns {"progressed", "aged_only", "seeded", "table_age_max",
+    "with_practice_credit"}.
     """
     cache = load_growth_cache(conn)
     min_table_age, max_table_age = table_age_range(cache)
@@ -204,7 +249,17 @@ def progress_all_players(conn, max_age: Optional[int] = None,
     else:
         players = conn.execute(text("SELECT * FROM simbbPlayers")).mappings().all()
 
-    progressed = aged_only = 0
+    # In-season attribute practice (services/familiarity): a fraction of a
+    # grade step on the practised attribute, only on the seeded end-season pass.
+    practice_by_player: Dict[int, Dict[str, float]] = {}
+    if league_year_id is not None:
+        try:
+            from services.familiarity import practice_fractions
+            practice_by_player = practice_fractions(conn, league_year_id)
+        except Exception:
+            log.exception("progress_all_players: practice credit unavailable, continuing without it")
+
+    progressed = aged_only = practised = 0
     for player in players:
         pid = int(player["id"])
         new_age = int(player["age"] or 0) + 1
@@ -212,7 +267,10 @@ def progress_all_players(conn, max_age: Optional[int] = None,
             _write_updates(conn, pid, {"age": new_age})
             aged_only += 1
             continue
-        updates = _progress_row(player, new_age, cache, league_year_id)
+        practice = practice_by_player.get(pid)
+        if practice:
+            practised += 1
+        updates = _progress_row(player, new_age, cache, league_year_id, practice=practice)
         _write_updates(conn, pid, updates)
         progressed += 1
 
@@ -223,4 +281,5 @@ def progress_all_players(conn, max_age: Optional[int] = None,
         "aged_only": aged_only,
         "seeded": league_year_id is not None,
         "table_age_max": max_table_age,
+        "with_practice_credit": practised,
     }
