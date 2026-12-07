@@ -94,6 +94,8 @@ JOB_CATEGORY: Dict[str, str] = {
     "ifa_advance_week": "ifa",
     "draft_auto_pick_expired": "admin",
     "draft_start": "draft",
+    "draft_start_day": "draft",
+    "draft_post_discord": "admin",
     "draft_advance_signing": "draft",
     "draft_run_auto_rounds": "draft",
     "draft_complete": "draft",
@@ -484,6 +486,11 @@ def _st_draft_start(st, job, p):
     d = st.get("draft") or {}
     rounds = d.get("total_rounds")
     return [{"title": "Draft begins", "detail": {"rounds": rounds}}]
+
+
+@stepper("draft_start_day")
+def _st_draft_start_day(st, job, p):
+    return [{"title": "Draft: the next draft day begins", "detail": {}}]
 
 
 @stepper("draft_run_auto_rounds")

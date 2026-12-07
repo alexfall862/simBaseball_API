@@ -42,6 +42,12 @@ _KINDS: List[Dict[str, Any]] = [
      "description": "A card for each recruit at or above the star threshold; the rest go on a commitments-this-week card."},
     {"kind": "classes", "label": "Recruiting class rankings", "when": "After each recruiting week", "levels": (3,),
      "description": "The top eight classes, ranked by the average of each school's five best recruits."},
+    {"kind": "draft_picks", "label": "Draft picks", "when": "As each pick of the first rounds is made", "levels": (9,),
+     "description": "A card for each pick of the announced rounds (the first two unless the draft's settings say otherwise)."},
+    {"kind": "draft_rounds", "label": "Draft round round-ups", "when": "When each later round finishes", "levels": (9,),
+     "description": "Every pick of a finished round, for the rounds that are not announced pick by pick."},
+    {"kind": "draft_classes", "label": "Draft classes", "when": "When the last pick is made", "levels": (9,),
+     "description": "Each club's whole draft class, one message a club."},
 ]
 
 

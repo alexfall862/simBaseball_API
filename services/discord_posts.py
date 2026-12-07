@@ -552,6 +552,18 @@ POSTERS: Dict[str, Callable[..., Dict[str, Any]]] = {
 }
 
 
+def _draft_poster(kind: str) -> Callable[..., Dict[str, Any]]:
+    """The draft's messages live in services/discord_draft.py (which imports
+    this module), so they are looked up when called."""
+    def poster(conn, level: int = 9, *, force: bool = False, **_) -> Dict[str, Any]:
+        from services import discord_draft
+        return discord_draft.DRAFT_POSTERS[kind](conn, level, force=force)
+    return poster
+
+
+POSTERS.update({kind: _draft_poster(kind) for kind in ("draft_picks", "draft_rounds", "draft_classes")})
+
+
 def post_one(conn, key: str, *, season: Optional[int] = None, week: Optional[int] = None,
              subweek: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
     """Post one message from the catalogue, by its key (e.g. ``mlb_home_runs``)."""

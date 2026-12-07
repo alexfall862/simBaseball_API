@@ -786,6 +786,31 @@ def draft_start_job(ctx: JobContext) -> Dict[str, Any]:
         return start_draft(conn, lyid)
 
 
+@job("draft_start_day", title="Draft: start the next draft day", group="market",
+     description="Resumes a draft that stopped at the end of a draft day (rounds 1-2, 3-5, 6-20 by default): "
+                 "the first pick of the next day goes on the clock. Skips unless the draft is waiting for a day.",
+     params={"league_year_id": P_LYID})
+def draft_start_day_job(ctx: JobContext) -> Dict[str, Any]:
+    from services import draft_auto
+    from services.draft import resume_draft
+    lyid = ctx.league_year_id()
+    with ctx.engine.begin() as conn:
+        if _draft_phase(conn, lyid) != "PAUSED":
+            ctx.skip("draft is not paused")
+        if not draft_auto.get_settings(conn, lyid)["day_break"]:
+            ctx.skip("draft was paused by hand, not at the end of a draft day")
+        return resume_draft(conn, lyid)
+
+
+@job("draft_post_discord", title="Draft: post to Discord", group="market",
+     description="Posts whatever the draft owes Discord: each pick of the announced rounds, a round-up of "
+                 "each later round, and every club's class once the picks are over. Safe to run again.",
+     params={"league_year_id": P_LYID})
+def draft_post_discord_job(ctx: JobContext) -> Dict[str, Any]:
+    from services.discord_draft import post_draft_due
+    return post_draft_due(ctx.engine, ctx.league_year_id())
+
+
 @job("draft_run_auto_rounds", title="Draft: run auto rounds", group="market",
      description="Makes every pick of the current run of auto rounds (locks team preferences on first use). "
                  "Skips when the draft is not in progress or the current round is live.",

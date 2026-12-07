@@ -143,7 +143,9 @@ def _set_signing_ask(conn, draft_pick_id: int, player_id: int,
     ), {"pid": draft_pick_id}).scalar()
     if slot is None:
         return {}
-    ask = compute_bonus_ask(slot, class_year, rank, int(pool_size))
+    # A drafted player always signs for his slot, so he never asks for more.
+    ask = min(compute_bonus_ask(slot, class_year, rank, int(pool_size)),
+              Decimal(str(slot)).quantize(Decimal("0.01")))
     will = WILLINGNESS.get(class_year, 1.0)
     conn.execute(text("""
         UPDATE draft_signing
@@ -367,9 +369,13 @@ def initialize_draft(conn, league_year_id: int, total_rounds: int = 20,
     # 5. Pre-create draft_signing rows with slot values
     _create_signing_rows(conn, league_year_id)
 
-    # 6. Populate round modes (default: rounds 1-3 live, rest auto)
+    # 6. Populate round modes. With draft plans installed every round runs
+    # on the clock (clubs on autopilot pick at once); before that the
+    # default was rounds 1-3 live and the rest auto.
     if live_rounds is None:
-        live_rounds = [1, 2, 3]
+        from services import draft_auto
+        live_rounds = (list(range(1, total_rounds + 1)) if draft_auto.installed(conn)
+                       else [1, 2, 3])
     live_set = set(live_rounds)
     for rnd in range(1, total_rounds + 1):
         mode = "live" if rnd in live_set else "auto"
@@ -474,8 +480,10 @@ def start_draft(conn, league_year_id: int) -> Dict[str, Any]:
             WHERE league_year_id = :lyid
         """), {"lyid": league_year_id})
     else:
-        deadline = datetime.utcnow() + timedelta(
-            seconds=state["seconds_per_pick"])
+        from services import draft_auto
+        deadline = datetime.utcnow() + timedelta(seconds=draft_auto.pick_seconds(
+            conn, league_year_id, state["current_round"], state["current_pick"],
+            state["seconds_per_pick"]))
         conn.execute(text("""
             UPDATE draft_state
             SET phase = 'IN_PROGRESS', pick_deadline_at = :deadline
@@ -524,8 +532,15 @@ def resume_draft(conn, league_year_id: int) -> Dict[str, Any]:
     if state["phase"] != "PAUSED":
         raise ValueError(f"Cannot resume: phase is {state['phase']}")
 
-    remaining = state["paused_remaining_s"] or state["seconds_per_pick"]
+    from services import draft_auto
+    clock = draft_auto.pick_seconds(
+        conn, league_year_id, state["current_round"], state["current_pick"],
+        state["seconds_per_pick"])
+    # A club on autopilot gets no clock; anyone else gets what was left.
+    remaining = min(clock, state["paused_remaining_s"] or clock)
     deadline = datetime.utcnow() + timedelta(seconds=remaining)
+    if draft_auto.installed(conn) and draft_auto.get_settings(conn, league_year_id)["day_break"]:
+        draft_auto.save_settings(conn, league_year_id, {"day_break": False})
 
     conn.execute(text("""
         UPDATE draft_state
@@ -767,13 +782,16 @@ def make_pick(conn, league_year_id: int, org_id: int, player_id: int,
 
     # A CPU-controlled org on the clock in a live round picks immediately.
     if (not advanced.get("draft_complete") and not advanced.get("auto_round")
-            and not is_auto):
+            and not advanced.get("day_break") and not is_auto):
         _cpu_autopick_chain(conn, league_year_id)
     return result
 
 
 def _cpu_autopick_chain(conn, league_year_id: int, max_picks: int = 60) -> int:
-    """While the org on the clock has no owner/GM, auto-pick for it."""
+    """While the club on the clock is on autopilot (its own switch, no
+    owner/GM, or the admin's automate-all), pick for it. The draft clock
+    carries on from where this leaves off."""
+    from services import draft_auto
     made = 0
     for _ in range(max_picks):
         state = _get_draft_state(conn, league_year_id)
@@ -786,7 +804,8 @@ def _cpu_autopick_chain(conn, league_year_id: int, max_picks: int = 60) -> int:
             WHERE league_year_id = :lyid AND `round` = :rnd AND pick_in_round = :pir
         """), {"lyid": league_year_id, "rnd": state["current_round"],
                "pir": state["current_pick"]}).first()
-        if not row or row[1] is not None or not _is_cpu_org(conn, int(row[0])):
+        if (not row or row[1] is not None
+                or not draft_auto.on_autopilot(conn, league_year_id, int(row[0]))):
             break
         try:
             auto_pick(conn, league_year_id)
@@ -822,6 +841,25 @@ def _advance_to_next_pick(conn, state: Dict) -> Dict:
     next_is_auto = _is_auto_round(
         conn, state["league_year_id"], next_round)
 
+    # The end of a draft day: stop here until the next day is started (by
+    # the league calendar or an admin, through resume).
+    from services import draft_auto
+    if next_pick == 1 and not next_is_auto and draft_auto.installed(conn):
+        settings = draft_auto.get_settings(conn, state["league_year_id"])
+        if draft_auto.starts_new_day(settings, next_round):
+            conn.execute(text("""
+                UPDATE draft_state
+                SET current_round = :rnd, current_pick = :pick, phase = 'PAUSED',
+                    pick_deadline_at = NULL, paused_remaining_s = :rem
+                WHERE league_year_id = :lyid
+            """), {"lyid": state["league_year_id"], "rnd": next_round, "pick": next_pick,
+                   "rem": draft_auto.clock_seconds(settings, next_round)})
+            draft_auto.save_settings(conn, state["league_year_id"], {"day_break": True})
+            _broadcast("draft_state_change", phase="PAUSED",
+                       current_round=next_round, current_pick=next_pick, day_break=True)
+            return {"draft_complete": False, "round": next_round,
+                    "pick": next_pick, "day_break": True}
+
     if next_is_auto:
         conn.execute(text("""
             UPDATE draft_state
@@ -836,8 +874,9 @@ def _advance_to_next_pick(conn, state: Dict) -> Dict:
         return {"draft_complete": False, "round": next_round,
                 "pick": next_pick, "auto_round": True}
     else:
-        deadline = datetime.utcnow() + timedelta(
-            seconds=state["seconds_per_pick"])
+        deadline = datetime.utcnow() + timedelta(seconds=draft_auto.pick_seconds(
+            conn, state["league_year_id"], next_round, next_pick,
+            state["seconds_per_pick"]))
         conn.execute(text("""
             UPDATE draft_state
             SET current_round = :rnd, current_pick = :pick,
@@ -863,8 +902,23 @@ def _smart_auto_pick(conn, league_year_id: int, org_id: int) -> int:
          unfilled quota
       3. Pure BPA fallback (original behaviour)
 
+    With draft plans installed the choice is the club's board, then its
+    plan, then the best available, all by its own scouts' view
+    (services/draft_auto.py). What follows is the earlier rule, kept for a
+    database without those tables and as the fallback should that fail.
+
     Returns a player_id.
     """
+    from services import draft_auto
+    if draft_auto.installed(conn):
+        try:
+            with conn.begin_nested():
+                return int(draft_auto.choose_for(conn, league_year_id, org_id)["player_id"])
+        except Exception:
+            logger.exception(
+                "draft: scouts'-view auto-pick failed for org %s; using the consensus ranking",
+                org_id)
+
     # --- Layer 1: Player Queue ---
     queued = conn.execute(text("""
         SELECT dpq.player_id
@@ -1082,6 +1136,9 @@ def sign_pick(conn, draft_pick_id: int, league_year_id: int,
     if offer_amt > budget:
         raise ValueError(
             f"Signing bonus offer ({offer_amt}) exceeds available budget ({budget})")
+
+    # A drafted player always signs for his slot value.
+    ask = min(ask, slot_value)
 
     offer_no = offers_made + 1
     prob = acceptance_probability(offer_amt, ask, class_year)
@@ -1540,6 +1597,32 @@ def get_draft_state(conn, league_year_id: int) -> Dict[str, Any]:
         "current_round_mode": _get_round_mode(
             conn, league_year_id, state["current_round"]),
         "auto_rounds_locked": bool(state.get("auto_rounds_locked", 0)),
+        **_automation_state(conn, league_year_id, state),
+    }
+
+
+def _automation_state(conn, league_year_id: int, state: Dict[str, Any]) -> Dict[str, Any]:
+    """The clock for this round, the draft day, and who is on autopilot."""
+    from services import draft_auto
+    settings = draft_auto.get_settings(conn, league_year_id)
+    is_installed = draft_auto.installed(conn)
+    on_clock = conn.execute(text("""
+        SELECT current_org_id FROM draft_picks
+        WHERE league_year_id = :lyid AND `round` = :rnd AND pick_in_round = :pir
+          AND player_id IS NULL
+    """), {"lyid": league_year_id, "rnd": state["current_round"],
+           "pir": state["current_pick"]}).scalar()
+    return {
+        "plans_installed": is_installed,
+        "round_clock_seconds": (draft_auto.clock_seconds(settings, state["current_round"])
+                                if is_installed else state["seconds_per_pick"]),
+        "clock": {"by_round": settings["clock"], "default": settings["clock_default"]},
+        "days": settings["days"],
+        "day": draft_auto.day_of_round(settings, state["current_round"]),
+        "day_break": bool(settings["day_break"]) and state["phase"] == "PAUSED",
+        "automate_all": bool(settings["automate_all"]),
+        "autopilot_org_ids": draft_auto.autopilot_orgs(conn, league_year_id),
+        "on_clock_org_id": int(on_clock) if on_clock is not None else None,
     }
 
 

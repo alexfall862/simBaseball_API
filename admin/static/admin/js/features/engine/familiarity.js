@@ -1,5 +1,5 @@
 // features/engine/familiarity.js — positional familiarity: intensity dial, level table,
-// resolution log (weekly practice, camp drills, decay) and the one-time backfill.
+// transfer matrix, resolution log (weekly practice, camp drills, decay) and the one-time backfill.
 
 import { api, adm } from '../../core/api.js';
 import { html, raw, esc, setHtml, delegate, q } from '../../core/html.js';
@@ -41,7 +41,17 @@ export async function mount(el, ctx) {
         <td>${numInput('season_games', l.season_games, { max: 400 })}</td>
         <td>${numInput('intensity_override', l.intensity_override == null ? '' : Math.round(l.intensity_override * 100), { step: 5 })}</td>
       </tr>`).join('');
-    const transferRows = POS_ORDER.map(from => [POS_LABEL[from], ...POS_ORDER.map(to => from === to ? '—' : pct((cfg.transfer[from] || {})[to]))]);
+    const tDefault = cfg.transfer_default || cfg.transfer;
+    const overrides = cfg.transfer_overrides || [];
+    const tCell = (from, to) => {
+      if (from === to) return '<td class="text-muted">—</td>';
+      const v = Math.round(Number((cfg.transfer[from] || {})[to] || 0) * 100);
+      const d = Math.round(Number((tDefault[from] || {})[to] || 0) * 100);
+      return `<td><input type="number" class="fam-t" data-from="${from}" data-to="${to}" data-default="${d}"
+        value="${v}" min="0" max="100" step="5" title="Default ${d}%" style="width:62px${v !== d ? ';border-color:var(--warning);background:var(--warning-soft)' : ''}" /></td>`;
+    };
+    const transferRows = POS_ORDER.map(from =>
+      `<tr><th>${POS_LABEL[from]}</th>${POS_ORDER.map(to => tCell(from, to)).join('')}</tr>`).join('');
     const run = (r) => r ? `${esc(r.ran_at)}${r.summary ? ` — <span class="text-muted small">${esc(JSON.stringify(r.summary))}</span>` : ''}` : '<span class="text-muted">not run</span>';
 
     setHtml(root, html`
@@ -96,17 +106,23 @@ export async function mount(el, ctx) {
         </div>
       </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <h3>Transfer between positions</h3>
-          <p class="text-muted small mb-2">Row: where the experience is. Column: share of it that counts there. Fixed in code (<code>services/familiarity.py</code>).</p>
-          ${raw(simpleTable(['From \\ To', ...POS_ORDER.map(p => POS_LABEL[p])], transferRows))}
+      <div class="card">
+        <div class="card-head"><div><h3>Transfer between positions</h3>
+          <p class="card-sub text-muted">Row: where the experience is. Column: % of it that counts there. A player's familiarity at a position is the higher of his own score there and the best transferred score, and learning a new position starts from that value. Changing a cell does not rewrite stored scores: it changes penalties and the starting point for learning from the next simulated week. Highlighted cells differ from the default (hover for it); clear a cell to put the default back.</p></div></div>
+        <div class="table-container"><table class="data-table" id="fam-transfer">
+          <thead><tr><th>From \\ To</th>${raw(POS_ORDER.map(p => `<th>${POS_LABEL[p]}</th>`).join(''))}</tr></thead>
+          <tbody>${raw(transferRows)}</tbody></table></div>
+        <div class="row mt-2" style="gap:16px;align-items:center">
+          <button class="btn btn-primary" id="fam-save-transfer">Save transfer</button>
+          <button class="btn btn-secondary" id="fam-reset-transfer" ${overrides.length ? '' : 'disabled'}>Reset all to defaults</button>
+          <span class="text-muted small">${overrides.length ? `${overrides.length} cell(s) changed from the default` : 'All cells at their defaults'}</span>
         </div>
-        <div class="card">
-          <h3>Severity and decay</h3>
-          ${raw(simpleTable(['Position', 'Severity'], POS_ORDER.map(p => [POS_LABEL[p], pct(cfg.severity[p])])))}
-          <p class="text-muted small mt-2">Decay at end-season by seasons idle: ${esc(Object.entries(cfg.decay.pct_by_idle_seasons).map(([k, v]) => `${k}: ${pct(v)}`).join(', '))}, 6+: ${pct(cfg.decay.pct_max)}, plus ${cfg.decay.flat} flat point. One idle season costs nothing.</p>
-        </div>
+      </div>
+
+      <div class="card">
+        <h3>Severity and decay</h3>
+        ${raw(simpleTable(['Position', 'Severity'], POS_ORDER.map(p => [POS_LABEL[p], pct(cfg.severity[p])])))}
+        <p class="text-muted small mt-2">Decay at end-season by seasons idle: ${esc(Object.entries(cfg.decay.pct_by_idle_seasons).map(([k, v]) => `${k}: ${pct(v)}`).join(', '))}, 6+: ${pct(cfg.decay.pct_max)}, plus ${cfg.decay.flat} flat point. One idle season costs nothing.</p>
       </div>`);
 
     const slider = q(root, '#fam-intensity');
@@ -134,6 +150,41 @@ export async function mount(el, ctx) {
         practice_attr_steps: t('practice_attr_steps'), lineup_weight: t('lineup_weight'),
       }, { signal: ctx.signal });
       toast.success('Levels and tunables saved');
+      await load();
+    });
+
+    busyButton(q(root, '#fam-save-transfer'), async () => {
+      const transfer = {};
+      let changed = 0;
+      for (const inp of root.querySelectorAll('#fam-transfer .fam-t')) {
+        const { from, to } = inp.dataset;
+        const cur = Math.round(Number((cfg.transfer[from] || {})[to] || 0) * 100);
+        const txt = inp.value.trim();
+        if (txt === '') {
+          if (cur !== Number(inp.dataset.default)) { (transfer[from] ||= {})[to] = null; changed++; }
+          continue;
+        }
+        const n = Number(txt);
+        if (!Number.isFinite(n) || n < 0 || n > 100) {
+          toast.error(`${POS_LABEL[from]} → ${POS_LABEL[to]} must be 0 to 100`);
+          inp.focus();
+          return;
+        }
+        if (Math.round(n) !== cur) { (transfer[from] ||= {})[to] = n / 100; changed++; }
+      }
+      if (!changed) { toast.info('No transfer changes to save'); return; }
+      const ok = await confirm({ title: `Save ${changed} transfer change(s)?`, message: 'Takes effect from the next simulated week. Stored scores are not rewritten.' });
+      if (!ok) return;
+      await api.put(adm('/familiarity/config'), { transfer }, { signal: ctx.signal });
+      toast.success(`Saved ${changed} transfer change(s)`);
+      await load();
+    });
+
+    busyButton(q(root, '#fam-reset-transfer'), async () => {
+      const ok = await confirm({ title: 'Reset the transfer matrix?', message: `Puts all ${overrides.length} changed cell(s) back to their defaults, from the next simulated week.` });
+      if (!ok) return;
+      await api.put(adm('/familiarity/config'), { transfer_reset: true }, { signal: ctx.signal });
+      toast.success('Transfer matrix reset to defaults');
       await load();
     });
 

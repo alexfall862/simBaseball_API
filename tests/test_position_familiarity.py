@@ -46,6 +46,19 @@ def test_transfer_never_exceeds_the_source_and_never_reaches_catcher_cheaply():
     assert fam.effective({"ss": 80.0, "cf": 70.0})["cf"] == 70.0
 
 
+def test_transfer_override_from_config_changes_effective_and_penalty():
+    s = _settings(1.0, familiarity_transfer_ss_sb="0.5", familiarity_transfer_cf_lf="1.7",
+                  familiarity_transfer_lf_cf="junk")
+    assert s.transfer["ss"]["sb"] == 0.5
+    assert s.transfer["cf"]["lf"] == 1.0                      # clamped to 0..1
+    assert s.transfer["lf"]["cf"] == fam.TRANSFER["lf"]["cf"]  # unreadable: default kept
+    assert fam.TRANSFER["ss"]["sb"] == 0.85                   # defaults are not mutated
+    assert fam.effective({"ss": 80.0}, s.transfer)["sb"] == pytest.approx(40.0)
+    assert fam.effective({"ss": 80.0})["sb"] == pytest.approx(68.0)
+    assert fam.penalties({"ss": 80.0}, 9, s)["sb"] > fam.penalties({"ss": 80.0}, 9, _settings(1.0))["sb"]
+    assert _settings().transfer is not _settings().transfer   # each Settings owns its copy
+
+
 def test_penalty_is_never_a_bonus_and_scales_with_intensity():
     full = _settings(1.0)
     master = {p: 100.0 for p in fam.POSITIONS}
@@ -463,3 +476,19 @@ def test_admin_config_round_trip(ctx):
     with pytest.raises(ValueError):
         fam.set_admin_config(conn, {"intensity": 1.5})
     assert fam.admin_status(conn, ly)["installed"] is True
+
+
+@db_only
+def test_admin_transfer_round_trip(ctx):
+    conn, ly, season = ctx
+    out = fam.set_admin_config(conn, {"transfer": {"ss": {"sb": 0.6, "tb": 0.75}, "c": {"fb": 0.4}}})
+    assert out["transfer"]["ss"]["sb"] == 0.6 and out["transfer"]["c"]["fb"] == 0.4
+    assert out["transfer_overrides"] == ["c>fb", "ss>sb"]      # ss>tb equals the default: not stored
+    assert out["transfer_default"]["ss"]["sb"] == 0.85
+    fam.set_admin_config(conn, {"transfer": {"ss": {"sb": None}}})
+    assert fam.load_settings(conn).transfer["ss"]["sb"] == 0.85
+    assert fam.admin_config(conn)["transfer_overrides"] == ["c>fb"]
+    for bad in ({"ss": {"ss": 0.5}}, {"xx": {"sb": 0.5}}, {"ss": {"sb": 1.5}}, {"ss": {"dh": 0.5}}):
+        with pytest.raises(ValueError):
+            fam.set_admin_config(conn, {"transfer": bad})
+    assert fam.set_admin_config(conn, {"transfer_reset": True})["transfer_overrides"] == []

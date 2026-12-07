@@ -28,6 +28,7 @@ log = logging.getLogger("app")
 _LOCK_NAME = "simbb_draft_clock"
 _TICK_S = float(os.getenv("DRAFT_CLOCK_TICK_S", "3"))
 _FOLLOWER_RETRY_S = 20.0
+_DISCORD_EVERY_TICKS = 5      # the draft's Discord posts are checked this often
 _started = False
 _start_lock = threading.Lock()
 
@@ -81,6 +82,7 @@ def _run(get_engine) -> None:
 def _lead(engine, lock_conn) -> None:
     """Tick while we hold the lock. Any DB error returns to re-election."""
     from services.draft import check_timer_expiry
+    ticks = 0
     while True:
         # Keep the lock connection alive (and detect a dropped session).
         lock_conn.execute(text("SELECT 1"))
@@ -100,4 +102,21 @@ def _lead(engine, lock_conn) -> None:
                              len(made), lyid)
             except Exception as e:
                 log.warning("draft clock: auto-pick failed for year %s: %s", lyid, e)
+        ticks += 1
+        if ticks % _DISCORD_EVERY_TICKS == 0:
+            _post_to_discord(engine)
         time.sleep(_TICK_S)
+
+
+def _post_to_discord(engine) -> None:
+    """Post what a live or signing draft owes Discord. Never stops the clock."""
+    try:
+        from services import discord_draft
+        with engine.connect() as conn:
+            lyid = discord_draft.current_draft(conn)
+        if lyid:
+            out = discord_draft.post_draft_due(engine, int(lyid), live_only=True)
+            if out["failed"]:
+                log.warning("draft clock: Discord posts failed: %s", out["failed"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("draft clock: Discord posting skipped: %s", e)

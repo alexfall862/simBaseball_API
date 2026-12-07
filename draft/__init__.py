@@ -654,3 +654,189 @@ def api_admin_run_auto_rounds():
         return jsonify(error="validation", message=str(e)), 400
     except SQLAlchemyError:
         return jsonify(error="db_error", message="Database error"), 500
+
+
+# ---------------------------------------------------------------------------
+# Plans, autopilot and the prospects list (services/draft_auto.py)
+# ---------------------------------------------------------------------------
+
+def _org_guard(org_id):
+    from services.org_auth import check_org_request
+    return check_org_request(org_id)
+
+
+def _flag(name: str) -> bool:
+    return (request.args.get(name) or "").lower() in ("1", "true", "yes")
+
+
+@draft_bp.get("/draft/prospects")
+def api_draft_prospects():
+    """The pool as the viewing club's scouts see it, ordered by what they see."""
+    from services import draft_auto
+    lyid = request.args.get("league_year_id", type=int)
+    viewing_org_id = request.args.get("viewing_org_id", type=int)
+    if not lyid or not viewing_org_id:
+        return jsonify(error="missing_fields", fields=["league_year_id", "viewing_org_id"]), 400
+    available = request.args.get("available_only")
+    try:
+        with get_engine().connect() as conn:
+            result = draft_auto.get_prospects(
+                conn, lyid, viewing_org_id,
+                page=request.args.get("page", 1, type=int),
+                per_page=request.args.get("per_page", 50, type=int),
+                sort=request.args.get("sort") or "rank",
+                direction=request.args.get("dir"),
+                search=request.args.get("search"),
+                source=request.args.get("source") or None,
+                ptype=request.args.get("ptype") or None,
+                need=request.args.get("need") or None,
+                ready=_flag("ready"),
+                status=request.args.get("status") or None,
+                available_only=available is None or available.lower() in ("1", "true", "yes"),
+            )
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+@draft_bp.get("/draft/prospects/by-id")
+def api_draft_prospects_by_id():
+    from services import draft_auto
+    lyid = request.args.get("league_year_id", type=int)
+    viewing_org_id = request.args.get("viewing_org_id", type=int)
+    if not lyid or not viewing_org_id:
+        return jsonify(error="missing_fields", fields=["league_year_id", "viewing_org_id"]), 400
+    try:
+        ids = [int(part) for part in (request.args.get("ids") or "").split(",") if part.strip()]
+    except ValueError:
+        return jsonify(error="validation", message="ids must be numbers"), 400
+    try:
+        with get_engine().connect() as conn:
+            players = draft_auto.get_prospects_by_id(conn, lyid, viewing_org_id, ids)
+        return jsonify(players=players), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+@draft_bp.get("/draft/plan/<int:org_id>")
+def api_get_draft_plan(org_id: int):
+    """A club's autopilot switch, plan and board, and the needs a plan can name."""
+    from services import draft_auto
+    lyid = request.args.get("league_year_id", type=int)
+    if not lyid:
+        return jsonify(error="missing_fields", fields=["league_year_id"]), 400
+    try:
+        with get_engine().connect() as conn:
+            result = draft_auto.get_plan(conn, lyid, org_id)
+        result["needs"] = [{"group": group, "label": label, "pitching": pitching}
+                           for group, (label, _spots, pitching) in draft_auto.GROUPS.items()]
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+@draft_bp.post("/draft/plan")
+def api_set_draft_plan():
+    """Change any of a club's plan, autopilot switch and board."""
+    from services import draft_auto
+    body, err = _require_json("league_year_id", "org_id")
+    if err:
+        return err
+    guard = _org_guard(body.get("org_id"))
+    if guard:
+        return guard
+    try:
+        with get_engine().begin() as conn:
+            result = draft_auto.set_plan(
+                conn, int(body["league_year_id"]), int(body["org_id"]),
+                plan=body.get("plan"), autopilot=body.get("autopilot"),
+                board=body.get("board"), updated_by=body.get("updated_by"))
+        _broadcast_autopilot(int(body["league_year_id"]))
+        return jsonify(result), 200
+    except (ValueError, TypeError) as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+@draft_bp.get("/draft/plan/<int:org_id>/preview")
+def api_draft_plan_preview(org_id: int):
+    """The club's next automatic picks as things stand."""
+    from services import draft_auto
+    lyid = request.args.get("league_year_id", type=int)
+    if not lyid:
+        return jsonify(error="missing_fields", fields=["league_year_id"]), 400
+    try:
+        with get_engine().connect() as conn:
+            result = draft_auto.preview_for(conn, lyid, org_id, request.args.get("count", 5, type=int))
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+def _broadcast_autopilot(lyid: int) -> None:
+    try:
+        from services.websocket_manager import ws_manager
+        ws_manager.broadcast({"type": "draft_autopilot_changed", "league_year_id": lyid})
+    except Exception:  # noqa: BLE001 - a missed broadcast only delays a refresh
+        pass
+
+
+@draft_bp.post("/draft/admin/autopilot")
+def api_admin_autopilot():
+    """Switch one club's autopilot, or every club's with ``all``."""
+    from services import draft_auto
+    guard = _require_admin()
+    if guard:
+        return guard
+    body, err = _require_json("league_year_id", "on")
+    if err:
+        return err
+    lyid = int(body["league_year_id"])
+    try:
+        with get_engine().begin() as conn:
+            if body.get("org_id") is not None:
+                draft_auto.set_plan(conn, lyid, int(body["org_id"]),
+                                    autopilot=bool(body["on"]), updated_by="admin")
+            else:
+                draft_auto.set_automate_all(conn, lyid, bool(body["on"]))
+            result = get_draft_state(conn, lyid)
+        _broadcast_autopilot(lyid)
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+@draft_bp.post("/draft/admin/settings")
+def api_admin_draft_settings():
+    """The clock by round, the rounds of each draft day, and how many
+    rounds are announced pick by pick."""
+    from services import draft_auto
+    guard = _require_admin()
+    if guard:
+        return guard
+    body, err = _require_json("league_year_id")
+    if err:
+        return err
+    lyid = int(body["league_year_id"])
+    changes = {key: body[key] for key in ("clock", "clock_default", "days", "announce_rounds")
+               if key in body}
+    try:
+        with get_engine().begin() as conn:
+            draft_auto.save_settings(conn, lyid, changes)
+            result = get_draft_state(conn, lyid)
+        return jsonify(result), 200
+    except (ValueError, TypeError) as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500

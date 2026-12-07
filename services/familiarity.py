@@ -80,6 +80,9 @@ SEVERITY: Dict[str, float] = {
 }
 
 # TRANSFER[from][to]: share of a score at ``from`` that counts at ``to``.
+# These are the defaults; any cell can be overridden from the admin panel
+# (league_config key ``familiarity_transfer_{from}_{to}``) and Settings.transfer
+# holds the matrix in force.
 TRANSFER: Dict[str, Dict[str, float]] = {
     "c":  {"fb": 0.50, "tb": 0.30, "sb": 0.20, "ss": 0.15, "lf": 0.25, "cf": 0.15, "rf": 0.25, "p": 0.15},
     "fb": {"c": 0.10, "sb": 0.35, "tb": 0.45, "ss": 0.25, "lf": 0.45, "cf": 0.25, "rf": 0.40, "p": 0.15},
@@ -146,6 +149,8 @@ class Settings:
     camp_points: float = 12.0
     lineup_weight: float = 0.25
     practice_attr_steps: float = 1.0
+    transfer: Dict[str, Dict[str, float]] = field(
+        default_factory=lambda: {src: dict(row) for src, row in TRANSFER.items()})
 
     def level(self, level: Optional[int]) -> LevelCfg:
         lv = self.levels.get(int(level)) if level is not None else None
@@ -187,7 +192,21 @@ def settings_from_config(cfg: Dict[str, Any]) -> Settings:
                 s.intensity_by_level[lvl] = _clamp01(float(raw))
             except (TypeError, ValueError):
                 pass
+    for src in POSITIONS:
+        for dst in POSITIONS:
+            if src == dst:
+                continue
+            raw = cfg.get(transfer_key(src, dst))
+            if raw not in (None, ""):
+                try:
+                    s.transfer[src][dst] = _clamp01(float(raw))
+                except (TypeError, ValueError):
+                    pass
     return s
+
+
+def transfer_key(src: str, dst: str) -> str:
+    return f"familiarity_transfer_{src}_{dst}"
 
 
 def load_settings(conn) -> Settings:
@@ -206,16 +225,19 @@ def age_mult(age: Optional[int]) -> float:
     return AGE_MULTS[-1][1]
 
 
-def effective(own: Dict[str, float]) -> Dict[str, float]:
+def effective(own: Dict[str, float],
+              transfer: Optional[Dict[str, Dict[str, float]]] = None) -> Dict[str, float]:
     """Effective familiarity at every position: own score or the best
-    transferred score, whichever is higher."""
+    transferred score, whichever is higher. ``transfer`` is the matrix in
+    force (Settings.transfer); None means the code defaults."""
+    matrix = TRANSFER if transfer is None else transfer
     out: Dict[str, float] = {}
     for pos in POSITIONS:
         best = float(own.get(pos, 0.0) or 0.0)
         for src, score in own.items():
             if src == pos or not score:
                 continue
-            t = TRANSFER.get(src, {}).get(pos, 0.0)
+            t = matrix.get(src, {}).get(pos, 0.0)
             if t and score * t > best:
                 best = score * t
         out[pos] = best
@@ -247,7 +269,7 @@ def penalties(own: Dict[str, float], level: Optional[int], s: Settings) -> Dict[
     line = s.level(level).line
     if intensity <= 0 or line <= 0:
         return out
-    eff = effective(own)
+    eff = effective(own, s.transfer)
     for pos in POSITIONS:
         out[pos] = round(shortfall(eff[pos], line) * SEVERITY[pos] * intensity, 4)
     return out
@@ -476,7 +498,7 @@ def apply_credits(conn, credits: Dict[int, Dict[str, float]], level_by_pid: Dict
     for pid, by_pos in credits.items():
         lv = s.level(level_by_pid.get(pid))
         own = own_all.get(pid, {})
-        eff = effective(own)
+        eff = effective(own, s.transfer)
         for pos, game_eq in by_pos.items():
             if pos not in POSITIONS:
                 continue
@@ -757,7 +779,7 @@ def apply_camp_drills(conn, league_year_id: int) -> Dict[str, Any]:
             continue
         cap = s.level(h[0]).cap
         own = own_all.get(pid, {})
-        base = effective(own)[pos]
+        base = effective(own, s.transfer)[pos]
         new = base if base >= cap else min(cap, base + s.camp_points * age_mult(ages.get(pid)))
         rows.append({"pid": pid, "pos": pos, "fam": round(max(new, own.get(pos, 0.0)), 2), "year": year})
     _write_rows(conn, rows)
@@ -1057,7 +1079,7 @@ def set_practice(conn, org_id: int, league_year_id: int, player_id: int,
 
 def _position_rows(own: Dict[str, float], last_active: Dict[str, Optional[int]],
                    level: Optional[int], s: Settings, exact: bool) -> List[Dict[str, Any]]:
-    eff = effective(own)
+    eff = effective(own, s.transfer)
     pen = penalties(own, level, s)
     rows = []
     for pos in POSITIONS:
@@ -1184,7 +1206,10 @@ def admin_config(conn) -> Dict[str, Any]:
         "levels": [{"level": l, "ready_line": c.line, "cap": c.cap, "season_games": c.games,
                     "intensity_override": s.intensity_by_level.get(l)}
                    for l, c in sorted(s.levels.items())],
-        "severity": SEVERITY, "transfer": TRANSFER,
+        "severity": SEVERITY,
+        "transfer": s.transfer, "transfer_default": TRANSFER,
+        "transfer_overrides": sorted(f"{a}>{b}" for a, row in s.transfer.items() for b, v in row.items()
+                                     if abs(v - TRANSFER.get(a, {}).get(b, 0.0)) > 1e-9),
         "decay": {"pct_by_idle_seasons": DECAY_PCT, "pct_max": DECAY_PCT_MAX, "flat": DECAY_FLAT},
     }
 
@@ -1193,8 +1218,16 @@ def set_admin_config(conn, body: Dict[str, Any]) -> Dict[str, Any]:
     """Update tunables in league_config. Body keys: intensity, practice_share,
     camp_points, lineup_weight, practice_attr_steps, and
     levels: [{level, ready_line?, cap?, season_games?, intensity_override?}]
-    (intensity_override null or "" clears the per-level override)."""
+    (intensity_override null or "" clears the per-level override),
+    transfer: {from: {to: 0..1 | null}} (null, or the default value, goes back
+    to the default) and transfer_reset: true (every cell back to its default,
+    applied before ``transfer``)."""
     updates: Dict[str, Optional[str]] = {}
+    if body.get("transfer_reset"):
+        for src in POSITIONS:
+            for dst in POSITIONS:
+                if src != dst:
+                    updates[transfer_key(src, dst)] = None
 
     def num(v, lo, hi, name):
         try:
@@ -1223,6 +1256,21 @@ def set_admin_config(conn, body: Dict[str, Any]) -> Dict[str, Any]:
         if "intensity_override" in lv:
             v = lv["intensity_override"]
             updates[f"familiarity_intensity_{lvl}"] = None if v in (None, "") else num(v, 0, 1, "intensity_override")
+    transfer = body.get("transfer") or {}
+    if not isinstance(transfer, dict):
+        raise ValueError("transfer must be an object {from: {to: share}}")
+    for src, row in transfer.items():
+        if src not in POSITIONS or not isinstance(row, dict):
+            raise ValueError(f"transfer: unknown position {src!r}")
+        for dst, v in row.items():
+            if dst not in POSITIONS or dst == src:
+                raise ValueError(f"transfer: no cell {src} -> {dst}")
+            if v in (None, ""):
+                updates[transfer_key(src, dst)] = None
+                continue
+            val = num(v, 0, 1, f"transfer {src} -> {dst}")
+            same = abs(float(val) - TRANSFER[src][dst]) < 1e-9
+            updates[transfer_key(src, dst)] = None if same else val
     for k, v in updates.items():
         if v is None:
             conn.execute(text("DELETE FROM league_config WHERE config_key = :k"), {"k": k})

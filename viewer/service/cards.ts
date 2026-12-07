@@ -6,6 +6,7 @@
  *   standings  standings with playoff odds
  *   signing    a free-agent signing
  *   commit     a college commitment
+ *   draft_pick a draft pick
  *   classes    the recruiting class rankings
  *   list       a round-up: the week's other commitments or signings
  *
@@ -417,6 +418,21 @@ export function commitCard(d: CommitData): Promise<Buffer> {
   });
 }
 
+export interface DraftPickData {
+  league: string; year: number; player: CardPlayer; team: CardTeam; round: number; pick: number;
+  overall: number; origin: string; role: string; slot: number;
+}
+
+export function draftPickCard(d: DraftPickData): Promise<Buffer> {
+  return announcementCard({
+    league: d.league, kicker: `${d.league} · ${d.year} draft`, player: d.player, team: d.team,
+    verb: `Round ${d.round} · Pick ${d.pick}`, headline: `Selected by the ${teamName(d.team)}`,
+    tiles: [['Overall', `#${d.overall}`], ['Role', d.role], ['From', d.origin],
+            ['Age', String(d.player.age ?? '—')], ['Bats / throws', `${d.player.bat_hand ?? '?'} / ${d.player.pitch_hand ?? '?'}`],
+            ['Slot value', d.slot ? money(d.slot) : '—']],
+  });
+}
+
 // --------------------------------------------------------------------------- //
 // Recruiting classes
 // --------------------------------------------------------------------------- //
@@ -512,7 +528,7 @@ export async function listCard(d: ListData): Promise<Buffer> {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const CARDS: Record<string, (data: any) => Promise<Buffer>> = {
   hot_cold: hotColdCard, leaders: leadersCard, standings: standingsCard,
-  signing: signingCard, commit: commitCard, classes: classesCard, list: listCard,
+  signing: signingCard, commit: commitCard, draft_pick: draftPickCard, classes: classesCard, list: listCard,
 };
 
 export const CARD_KINDS = Object.keys(CARDS);

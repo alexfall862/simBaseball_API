@@ -326,11 +326,14 @@ def schedule_viewer(
     week_end: int = None,
     page: int = 1,
     page_size: int = 200,
+    subweek: str = None,
+    game_type: str = None,
 ) -> Dict[str, Any]:
     """
     Query schedule data with filtering, JOINing team names.
 
-    Returns paginated game rows plus a per-week summary.
+    Returns paginated game rows plus a per-week summary of the rows matched,
+    and `seasons`: the years that have games (at the level, when one is given).
     """
     seasons = tables["seasons"]
     season_row = conn.execute(
@@ -360,6 +363,14 @@ def schedule_viewer(
         where_parts.append("g.season_week <= :week_end")
         params["week_end"] = week_end
 
+    if subweek:
+        where_parts.append("g.season_subweek = :subweek")
+        params["subweek"] = subweek
+
+    if game_type:
+        where_parts.append("g.game_type = :game_type")
+        params["game_type"] = game_type
+
     where_sql = " AND ".join(where_parts)
 
     # Count total matching games
@@ -380,6 +391,8 @@ def schedule_viewer(
                at.team_name AS away_team_name,
                at.team_abbrev AS away_team_abbrev,
                g.random_seed,
+               g.game_type,
+               g.is_conference,
                gr.home_score,
                gr.away_score,
                gr.game_outcome,
@@ -426,6 +439,8 @@ def schedule_viewer(
             "series_count": m["series_count"],
         }
 
+    seasons_played = seasons_with_games(conn, league_level)
+
     return {
         "games": games,
         "total": total,
@@ -437,8 +452,139 @@ def schedule_viewer(
             "team_id": team_id,
             "week_start": week_start,
             "week_end": week_end,
+            "subweek": subweek,
+            "game_type": game_type,
         },
         "weeks_summary": weeks_summary,
+        "seasons": seasons_played,
+    }
+
+
+def seasons_with_games(conn, league_level: int = None) -> List[int]:
+    """The years that have games on the schedule, oldest first."""
+    level_sql = "AND g.league_level = :league_level" if league_level is not None else ""
+    params = {"league_level": league_level} if league_level is not None else {}
+    rows = conn.execute(text("""
+        SELECT s.year FROM seasons s
+        WHERE EXISTS (SELECT 1 FROM gamelist g WHERE g.season = s.id %s)
+        ORDER BY s.year
+    """ % level_sql), params).all()
+    return [int(r[0]) for r in rows]
+
+
+def summary_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """One team's games in one week of one kind, as the API serves it."""
+    def n(key):
+        return int(row.get(key) or 0)
+    return {
+        "team_id": int(row["team_id"]),
+        "week": int(row["season_week"]),
+        "game_type": row.get("game_type") or "regular",
+        "games": n("games"),
+        "wins": n("wins"),
+        "losses": n("losses"),
+        "ties": n("ties"),
+        "home_wins": n("home_wins"),
+        "home_losses": n("home_losses"),
+        "runs_for": n("runs_for"),
+        "runs_against": n("runs_against"),
+    }
+
+
+def schedule_summary(
+    conn,
+    tables,
+    season_year: int,
+    league_level: int,
+    week_start: int = None,
+    week_end: int = None,
+    conference: str = None,
+    team_id: int = None,
+) -> Dict[str, Any]:
+    """
+    Every team's results by week: games scheduled, won, lost and tied, the
+    home part of the record, and runs for and against. One row for a team, a
+    week and a game type, so a caller can roll weeks up into months or a
+    season and keep the postseason apart. Cancelled games count as scheduled
+    and nothing else.
+
+    Also the weeks of the season that have games at the level.
+    """
+    seasons = tables["seasons"]
+    season_row = conn.execute(
+        select(seasons.c.id).where(seasons.c.year == season_year)
+    ).first()
+    if not season_row:
+        raise ValueError("No season found for year %d" % season_year)
+
+    where_parts = ["g.season = :season_id", "g.league_level = :league_level"]
+    params: Dict[str, Any] = {"season_id": season_row[0], "league_level": league_level}
+    if week_start is not None:
+        where_parts.append("g.season_week >= :week_start")
+        params["week_start"] = week_start
+    if week_end is not None:
+        where_parts.append("g.season_week <= :week_end")
+        params["week_end"] = week_end
+    where_sql = " AND ".join(where_parts)
+
+    team_parts = []
+    if conference:
+        team_parts.append("t.conference = :conference")
+        params["conference"] = conference
+    if team_id is not None:
+        team_parts.append("t.id = :team_id")
+        params["team_id"] = team_id
+    team_sql = ("WHERE " + " AND ".join(team_parts)) if team_parts else ""
+
+    # Each game twice: once from the home side, once from the away side.
+    side = """
+        SELECT g.{mine} AS team_id, {home} AS is_home, g.season_week, g.game_type,
+               gr.game_id AS result_id, gr.game_outcome, gr.winning_team_id,
+               gr.{mine_score} AS runs_for, gr.{their_score} AS runs_against
+        FROM gamelist g
+        LEFT JOIN game_results gr ON gr.game_id = g.id
+        WHERE %s
+    """ % where_sql
+    played = "x.result_id IS NOT NULL AND COALESCE(x.game_outcome, '') <> 'CANCELLED'"
+    rows = conn.execute(text("""
+        SELECT x.team_id, x.season_week, x.game_type,
+               COUNT(*) AS games,
+               SUM(CASE WHEN {played} AND x.winning_team_id = x.team_id THEN 1 ELSE 0 END) AS wins,
+               SUM(CASE WHEN {played} AND x.winning_team_id IS NOT NULL
+                         AND x.winning_team_id <> x.team_id THEN 1 ELSE 0 END) AS losses,
+               SUM(CASE WHEN {played} AND x.winning_team_id IS NULL THEN 1 ELSE 0 END) AS ties,
+               SUM(CASE WHEN {played} AND x.is_home = 1
+                         AND x.winning_team_id = x.team_id THEN 1 ELSE 0 END) AS home_wins,
+               SUM(CASE WHEN {played} AND x.is_home = 1 AND x.winning_team_id IS NOT NULL
+                         AND x.winning_team_id <> x.team_id THEN 1 ELSE 0 END) AS home_losses,
+               SUM(CASE WHEN {played} THEN COALESCE(x.runs_for, 0) ELSE 0 END) AS runs_for,
+               SUM(CASE WHEN {played} THEN COALESCE(x.runs_against, 0) ELSE 0 END) AS runs_against
+        FROM ({home_side} UNION ALL {away_side}) x
+        JOIN teams t ON t.id = x.team_id
+        {team_sql}
+        GROUP BY x.team_id, x.season_week, x.game_type
+        ORDER BY x.team_id, x.season_week
+    """.format(
+        played=played,
+        home_side=side.format(mine="home_team", home=1,
+                              mine_score="home_score", their_score="away_score"),
+        away_side=side.format(mine="away_team", home=0,
+                              mine_score="away_score", their_score="home_score"),
+        team_sql=team_sql,
+    )), params).mappings().all()
+
+    week_rows = conn.execute(text("""
+        SELECT g.season_week, COUNT(*) AS games
+        FROM gamelist g
+        WHERE g.season = :season_id AND g.league_level = :league_level
+        GROUP BY g.season_week ORDER BY g.season_week
+    """), {"season_id": season_row[0], "league_level": league_level}).all()
+
+    return {
+        "season_year": season_year,
+        "league_level": league_level,
+        "weeks": [int(r[0]) for r in week_rows],
+        "rows": [summary_row(dict(r)) for r in rows],
     }
 
 

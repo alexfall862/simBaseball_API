@@ -1923,6 +1923,8 @@ def get_schedule():
       - league_level (optional): Filter by level
       - team_id (optional): Filter to games involving this team
       - week_start / week_end (optional): Week range filter
+      - subweek (optional): One day of the week (a, b, c or d)
+      - game_type (optional): regular, playoff, allstar or wbc
       - page (optional): Page number (default 1)
       - page_size (optional): Results per page (default 200, max 500)
     """
@@ -1936,6 +1938,8 @@ def get_schedule():
     week_end = request.args.get("week_end", type=int)
     page = request.args.get("page", 1, type=int)
     page_size = min(request.args.get("page_size", 200, type=int), 500)
+    subweek = (request.args.get("subweek") or "").strip().lower() or None
+    game_type = (request.args.get("game_type") or "").strip().lower() or None
 
     try:
         from services.schedule_generator import _get_tables, schedule_viewer
@@ -1952,6 +1956,8 @@ def get_schedule():
                 week_end=week_end,
                 page=page,
                 page_size=page_size,
+                subweek=subweek,
+                game_type=game_type,
             )
 
         return jsonify(result), 200
@@ -1965,6 +1971,49 @@ def get_schedule():
     except Exception as e:
         current_app.logger.exception("get_schedule: unexpected error")
         return jsonify(error="unexpected_error", message=str(e)), 500
+
+
+@games_bp.get("/schedule/summary")
+def get_schedule_summary():
+    """
+    Every team's results by week at one level, for league-wide month and
+    season views: one row for a team, a week and a game type.
+
+    Query parameters:
+      - season_year (required), league_level (required)
+      - week_start / week_end (optional): Week range filter
+      - conference (optional): Only teams of this conference
+      - team_id (optional): Only this team
+    """
+    season_year = request.args.get("season_year", type=int)
+    league_level = request.args.get("league_level", type=int)
+    if not season_year or not league_level:
+        return jsonify(error="missing_field",
+                       message="season_year and league_level are required"), 400
+
+    try:
+        from services.schedule_generator import _get_tables, schedule_summary
+
+        engine = get_engine()
+        tables = _get_tables(engine)
+        with engine.connect() as conn:
+            result = schedule_summary(
+                conn, tables,
+                season_year=season_year,
+                league_level=league_level,
+                week_start=request.args.get("week_start", type=int),
+                week_end=request.args.get("week_end", type=int),
+                conference=(request.args.get("conference") or "").strip() or None,
+                team_id=request.args.get("team_id", type=int),
+            )
+        return jsonify(result), 200
+
+    except ValueError as e:
+        current_app.logger.warning("get_schedule_summary validation error: %s", e)
+        return jsonify(error="validation_error", message=str(e)), 400
+    except SQLAlchemyError as e:
+        current_app.logger.exception("get_schedule_summary: database error")
+        return jsonify(error="database_error", message=str(e)), 500
 
 
 def _build_linescore(pbp_data, home_abbrev, away_abbrev, final_home, final_away):

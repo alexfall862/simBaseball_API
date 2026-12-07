@@ -31,6 +31,9 @@ each has its own channel setting.
 | Free-agent signings (MLB) | When signings happen | A card per signing at or above the value threshold; the rest on one round-up card. |
 | Recruiting commitments (college) | After each recruiting week | A card per recruit at or above the star threshold (4 by default); the rest on a commitments-this-week card. |
 | Recruiting class rankings (college) | After each recruiting week | Top eight classes. |
+| Draft picks (MLB) | As each pick of the first two rounds is made | A card per pick. |
+| Draft round round-ups (MLB) | When each later round finishes | Every pick of the round. |
+| Draft classes (MLB) | When the last pick is made | Each club's class, a message a club. See `docs/draft_autopilot.md`. |
 
 How the lists are chosen (`services/discord_cards.py`):
 

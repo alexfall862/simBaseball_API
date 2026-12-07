@@ -458,9 +458,20 @@ def compute_power_rankings(
     league_level: int,
     weights: Optional[Dict[str, float]] = None,
     recent_weeks: int = 3,
+    include_roster: bool = True,
 ) -> Dict[str, Any]:
-    """Composite power rankings from ELO, recent record, run diff, roster OVR."""
+    """Composite power rankings from ELO, recent record, run diff, roster OVR.
+
+    ``include_roster=False`` leaves the roster part out and shares its weight
+    among the others: the public version, since roster OVR is built from true
+    player ratings.
+    """
     w = weights or dict(_DEFAULT_POWER_WEIGHTS)
+    if not include_roster:
+        rest = {k: v for k, v in w.items() if k != "roster_ovr"}
+        total = sum(rest.values()) or 1.0
+        w = {k: round(v / total, 4) for k, v in rest.items()}
+        w["roster_ovr"] = 0.0
     recent_weeks = max(1, min(8, recent_weeks))
 
     # Reuse ELO computation
@@ -523,7 +534,7 @@ def compute_power_rankings(
         recent_pct[tid] = recent_wins.get(tid, 0) / rg if rg > 0 else 0.0
 
     # Roster OVR
-    roster_ovr = _compute_team_ovr_bulk(conn, league_level)
+    roster_ovr = _compute_team_ovr_bulk(conn, league_level) if include_roster else {}
 
     # Normalize each component to 0-100
     norm_elo = _normalize_values(elo_by_id)
@@ -540,15 +551,18 @@ def compute_power_rankings(
         composite = (w["elo"] * ne + w["recent"] * nr +
                      w["run_diff"] * nd + w["roster_ovr"] * no)
         rec = record_by_id.get(tid, {})
+        components = {
+            "elo": {"raw": round(elo_by_id.get(tid, 1500.0), 1), "normalized": round(ne, 1)},
+            "recent": {"raw": round(recent_pct.get(tid, 0.0), 3), "normalized": round(nr, 1)},
+            "run_diff": {"raw": round(run_diff_pg.get(tid, 0.0), 2), "normalized": round(nd, 1)},
+        }
+        if include_roster:
+            components["roster_ovr"] = {"raw": round(roster_ovr.get(tid, 0.0), 1),
+                                        "normalized": round(no, 1)}
         team_list.append({
             **info,
             "composite_score": round(composite, 2),
-            "components": {
-                "elo": {"raw": round(elo_by_id.get(tid, 1500.0), 1), "normalized": round(ne, 1)},
-                "recent": {"raw": round(recent_pct.get(tid, 0.0), 3), "normalized": round(nr, 1)},
-                "run_diff": {"raw": round(run_diff_pg.get(tid, 0.0), 2), "normalized": round(nd, 1)},
-                "roster_ovr": {"raw": round(roster_ovr.get(tid, 0.0), 1), "normalized": round(no, 1)},
-            },
+            "components": components,
             "wins": rec.get("wins", 0),
             "losses": rec.get("losses", 0),
             "games_played": rec.get("games_played", 0),

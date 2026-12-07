@@ -38,8 +38,12 @@ A full-time season closes 90% of the gap between a player's score and the cap.
 own score there and a related position's score times a transfer factor (SS to
 2B 85%, SS to 3B 75%, CF to a corner 90%, a corner to CF 70%, anything to C 5 to
 10%). When a player starts earning at a new position he starts from the
-transferred value, not from zero. The full matrix is `TRANSFER` in the service
-and is shown on the admin page.
+transferred value, not from zero. The defaults are `TRANSFER` in the service.
+Every cell can be changed on the admin page (Transfer between positions); a
+changed cell is stored as `familiarity_transfer_{from}_{to}` in `league_config`,
+and clearing it, or saving the default value, deletes the key. A change takes
+effect from the next simulated week. It does not rewrite stored scores: it
+changes penalties, tiers and the starting point for learning a new position.
 
 **Age.** Learning speed is 1.25x at 22 and under, 1.0x at 23 to 27, 0.75x at 28
 to 31 and 0.5x from 32.
@@ -145,7 +149,7 @@ seeding never becomes a silent full penalty. Running the backfill again with
 | `player_practice` | One row per player per season: practice position, practice attribute, camp drill, owning org |
 | `player_practice_attr_weeks` | Weeks of attribute practice per (player, season, attribute) |
 | `familiarity_runs` | One row per resolution step that has run |
-| `league_config` | `familiarity_intensity`, `familiarity_practice_share`, `familiarity_camp_points`, `familiarity_lineup_weight`, `practice_attr_steps`, and per level `familiarity_line_{n}`, `familiarity_cap_{n}`, `familiarity_games_{n}`, `familiarity_intensity_{n}` |
+| `league_config` | `familiarity_intensity`, `familiarity_practice_share`, `familiarity_camp_points`, `familiarity_lineup_weight`, `practice_attr_steps`, and per level `familiarity_line_{n}`, `familiarity_cap_{n}`, `familiarity_games_{n}`, `familiarity_intensity_{n}`; per changed transfer cell `familiarity_transfer_{from}_{to}` (e.g. `familiarity_transfer_ss_sb`) |
 
 `defense_xp_config` and `services/defense_xp.py` belonged to the earlier
 starts-based design. The module is removed; the table is no longer read.

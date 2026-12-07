@@ -1027,7 +1027,8 @@ def team_stats():
     """
     Team aggregate batting and pitching stats.
 
-    Query params: league_year_id (required), league_level
+    Query params: league_year_id (required), league_level,
+      stat_type (regular|playoff, default regular)
     """
     from sqlalchemy import text as sa_text
 
@@ -1037,6 +1038,10 @@ def team_stats():
                        message="league_year_id is required"), 400
 
     league_level = request.args.get("league_level", type=int)
+    tables, stat_type, st_err = _stat_tables()
+    if st_err:
+        return st_err
+    bat_tbl, pit_tbl, fld_tbl = tables
 
     engine = get_engine()
     try:
@@ -1061,7 +1066,7 @@ def team_stats():
                        SUM(bs.caught_stealing) AS cs,
                        SUM(bs.plate_appearances) AS pa,
                        SUM(bs.hbp) AS hbp
-                FROM player_batting_stats bs
+                FROM {bat_tbl} bs
                 JOIN teams tm ON tm.id = bs.team_id
                 WHERE bs.league_year_id = :lyid {level_filter}
                 GROUP BY bs.team_id, tm.team_abbrev, tm.team_level
@@ -1087,7 +1092,7 @@ def team_stats():
                        SUM(ps.hbp) AS hbp,
                        SUM(ps.pitches_thrown) AS pitches,
                        SUM(ps.wildpitches) AS wp
-                FROM player_pitching_stats ps
+                FROM {pit_tbl} ps
                 JOIN teams tm ON tm.id = ps.team_id
                 WHERE ps.league_year_id = :lyid {level_filter}
                 GROUP BY ps.team_id, tm.team_abbrev, tm.team_level
@@ -1178,7 +1183,7 @@ def team_stats():
                        SUM(fs.assists) AS a,
                        SUM(fs.errors) AS e,
                        SUM(fs.double_plays) AS dp
-                FROM player_fielding_stats fs
+                FROM {fld_tbl} fs
                 JOIN teams tm ON tm.id = fs.team_id
                 WHERE fs.league_year_id = :lyid {level_filter}
                 GROUP BY fs.team_id, tm.team_abbrev, tm.team_level
@@ -1242,7 +1247,8 @@ def team_stats():
                 "def_eff": f"{def_eff:.3f}",
             })
 
-        return jsonify(batting=batting, pitching=pitching, fielding=fielding), 200
+        return jsonify(batting=batting, pitching=pitching, fielding=fielding,
+                       stat_type=stat_type), 200
 
     except SQLAlchemyError as e:
         logger.exception("Stats endpoint error: %s", e)
@@ -2544,3 +2550,125 @@ def stat_distribution():
     except SQLAlchemyError as e:
         logger.exception("Stats distribution error: %s", e)
         return jsonify(error="database_error", message=str(e)), 500
+
+
+# ---------------------------------------------------------------------------
+# Statistics page views: splits, a club against the league, single-game
+# highs, who qualifies, and the public team rankings (services/stat_views.py)
+# ---------------------------------------------------------------------------
+
+def _stat_view(build):
+    """Run a stat view: 400 for a bad request, 500 for a database error."""
+    league_year_id = request.args.get("league_year_id", type=int)
+    league_level = request.args.get("league_level", type=int)
+    if not league_year_id or not league_level:
+        return jsonify(error="missing_field",
+                       message="league_year_id and league_level are required"), 400
+    try:
+        with get_engine().connect() as conn:
+            return jsonify(build(conn, league_year_id, league_level)), 200
+    except ValueError as e:
+        return jsonify(error="validation_error", message=str(e)), 400
+    except SQLAlchemyError as e:
+        logger.exception("Stat view error: %s", e)
+        return jsonify(error="database_error", message=str(e)), 500
+
+
+def _stat_type_arg():
+    return (request.args.get("stat_type") or "regular").strip().lower()
+
+
+@stats_bp.get("/stats/splits/<category>")
+def stat_splits(category: str):
+    """
+    Batting or pitching by month or by opponent.
+
+    Without `slice`: a row for each month (or opponent), for the team given
+    or the whole level. With `slice` (a month number, or an opponent's team
+    id): the players of that month or against that opponent.
+
+    Query params: league_year_id, league_level (required), by (month|opponent),
+      slice, team_id, stat_type (regular|playoff), min_pa or min_ip,
+      sort (batting: ops avg obp slg pa h hr rbi r sb bb so; pitching: era whip
+      k9 ip so w sv), limit (default 100, max 500)
+    """
+    if category not in ("batting", "pitching"):
+        return jsonify(error="not_found", message="category must be batting or pitching"), 404
+    from services import stat_views
+
+    by = (request.args.get("by") or "month").strip().lower()
+    slice_value = request.args.get("slice", type=int)
+    team_id = request.args.get("team_id", type=int)
+    limit = request.args.get("limit", 100, type=int)
+    if category == "batting":
+        return _stat_view(lambda conn, lyid, level: stat_views.batting_splits(
+            conn, lyid, level, by=by, slice_value=slice_value, team_id=team_id,
+            game_type=_stat_type_arg(), min_pa=request.args.get("min_pa", 0, type=float),
+            sort=(request.args.get("sort") or "ops").strip().lower(), limit=limit))
+    return _stat_view(lambda conn, lyid, level: stat_views.pitching_splits(
+        conn, lyid, level, by=by, slice_value=slice_value, team_id=team_id,
+        game_type=_stat_type_arg(), min_ip=request.args.get("min_ip", 0, type=float),
+        sort=(request.args.get("sort") or "era").strip().lower(), limit=limit))
+
+
+@stats_bp.get("/stats/club")
+def stat_club():
+    """
+    A club's players against the league: each player's line with his
+    percentile and rank in the pool of regulars at the level.
+
+    Query params: league_year_id, league_level, team_id (required),
+      category (batting|pitching), stat_type (regular|playoff)
+    """
+    from services import stat_views
+
+    team_id = request.args.get("team_id", type=int)
+    if not team_id:
+        return jsonify(error="missing_field", message="team_id is required"), 400
+    category = (request.args.get("category") or "batting").strip().lower()
+    return _stat_view(lambda conn, lyid, level: stat_views.club_against_league(
+        conn, lyid, level, team_id, category=category, stat_type=_stat_type_arg()))
+
+
+@stats_bp.get("/stats/leaders")
+def stat_leaders():
+    """
+    The top few players in each headline batting and pitching stat.
+
+    Query params: league_year_id, league_level (required),
+      stat_type (regular|playoff), limit (default 5, max 25)
+    """
+    from services import stat_views
+    return _stat_view(lambda conn, lyid, level: stat_views.league_leaders(
+        conn, lyid, level, stat_type=_stat_type_arg(),
+        limit=request.args.get("limit", 5, type=int)))
+
+
+@stats_bp.get("/stats/qualifying")
+def stat_qualifying():
+    """The plate appearances, innings pitched and innings fielded that qualify
+    a player for a rate title, from the games teams at the level have played."""
+    from services import stat_views
+    return _stat_view(stat_views.qualifying)
+
+
+@stats_bp.get("/stats/highs")
+def stat_highs():
+    """
+    The best single games of a season at a level.
+
+    Query params: league_year_id, league_level (required), team_id,
+      stat_type (regular|playoff), limit (default 5, max 25)
+    """
+    from services import stat_views
+    return _stat_view(lambda conn, lyid, level: stat_views.game_highs(
+        conn, lyid, level, team_id=request.args.get("team_id", type=int),
+        game_type=_stat_type_arg(), limit=request.args.get("limit", 5, type=int)))
+
+
+@stats_bp.get("/stats/rankings")
+def stat_rankings():
+    """Elo, RPI, expected record and power for every team at a level. The
+    power score is results only (no roster ratings)."""
+    from services import stat_views
+    return _stat_view(stat_views.public_rankings)

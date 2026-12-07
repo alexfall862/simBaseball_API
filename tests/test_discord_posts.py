@@ -85,7 +85,7 @@ def test_links_and_invite():
 
 def test_catalogue_and_settings_validation():
     keys = [m["key"] for m in CFG.catalogue()]
-    assert len(keys) == len(set(keys)) == 14
+    assert len(keys) == len(set(keys)) == 17   # 14 game and market messages + 3 for the draft
     assert {"mlb_home_runs", "college_home_runs", "mlb_slumps", "college_slumps", "mlb_standings",
             "mlb_signings", "college_commits", "college_classes"} <= set(keys)
     assert "college_standings" not in keys and "mlb_commits" not in keys

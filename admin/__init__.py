@@ -2796,7 +2796,8 @@ def admin_training_camp_apply():
 
 @admin_bp.get("/familiarity/config")
 def admin_familiarity_config():
-    """Intensity dial, level lines / caps and the fixed tables."""
+    """Intensity dial, level lines / caps, the transfer matrix in force (with
+    its defaults and the overridden cells) and the fixed tables."""
     from services.familiarity import admin_config
     return _prog_call(admin_config)
 
@@ -2805,7 +2806,9 @@ def admin_familiarity_config():
 def admin_familiarity_config_set():
     """Body: {intensity?, practice_share?, camp_points?, lineup_weight?,
     practice_attr_steps?, levels?: [{level, ready_line?, cap?, season_games?,
-    intensity_override?}]}. Takes effect on the next simulated week."""
+    intensity_override?}], transfer?: {from: {to: 0..1 | null}},
+    transfer_reset?: true}. A null transfer cell goes back to its default.
+    Takes effect on the next simulated week."""
     guard = _require_admin()
     if guard:
         return guard
