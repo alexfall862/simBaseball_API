@@ -316,7 +316,19 @@ def get_player_scouting_visibility(conn, org_id, player_id):
         ).first()
         if not exists:
             return {"pool": "none", "unlocked": [], "available_actions": []}
-        return {"pool": "pro", "unlocked": [], "available_actions": []}
+        # A player with no active contract (a free agent, a player on
+        # waivers that cleared) is scouted like a pro: the club's unlocks
+        # count and the two pro actions are on offer. Without this a free
+        # agent's ratings stayed estimates after the club had scouted him.
+        unlocked_set = _load_scouting_actions_single(conn, org_id, player_id)
+        return {
+            "pool": "pro",
+            "unlocked": sorted(unlocked_set),
+            "available_actions": [
+                action for action in ("pro_attrs_precise", "pro_potential_precise")
+                if action not in unlocked_set
+            ],
+        }
 
     m = player_info._mapping
     holding_org = m["holding_org"]

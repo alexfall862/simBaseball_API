@@ -2280,8 +2280,19 @@ def get_org_financial_summary(org_abbrev: str, league_year: int):
             if k in ("interest_income", "interest_expense")
         }
 
+        # Everything else posted to the year without a game week: playoff
+        # gate and media money, scouting purchases, cash in trades. They used
+        # to count in the revenue and expense totals but not in the balances,
+        # so a club with any of them showed a wrong ending balance.
+        other_year_events = {
+            k: v
+            for k, v in year_level_totals.items()
+            if k not in year_start_events and k not in interest_events
+        }
+
         year_start_net = sum(year_start_events.values())
         interest_net = sum(interest_events.values())
+        other_year_net = sum(other_year_events.values())
 
         # Season revenue/expenses (include year-level + weekly + interest)
         season_revenue = 0.0
@@ -2359,7 +2370,9 @@ def get_org_financial_summary(org_abbrev: str, league_year: int):
                 }
             )
 
-        ending_balance_before_interest = cumulative
+        # The weekly running balance leaves these out (they have no week);
+        # they land here, so ending_balance is the club's real balance.
+        ending_balance_before_interest = cumulative + other_year_net
         ending_balance = ending_balance_before_interest + interest_net
 
     return {
@@ -2372,6 +2385,7 @@ def get_org_financial_summary(org_abbrev: str, league_year: int):
         "season_revenue": season_revenue,
         "season_expenses": season_expenses,
         "year_start_events": year_start_events,
+        "other_year_events": other_year_events,
         "weeks": weeks_summary,
         "interest_events": interest_events,
         "ending_balance_before_interest": ending_balance_before_interest,
@@ -2455,6 +2469,39 @@ def get_org_financial_summary_endpoint(org_abbrev):
         return jsonify(error="database_error", message=str(e)), 500
 
     return jsonify(summary), 200
+
+
+@rosters_bp.get("/orgs/<string:org_abbrev>/financial_outlook")
+def get_org_financial_outlook_endpoint(org_abbrev):
+    """GET /orgs/<abbrev>/financial_outlook?years=5
+
+    Cash now, and a projection of revenue, payroll (committed and estimated
+    renewals) and year-end cash for this season and the next few
+    (services/financial_outlook.py, docs/financial_outlook.md)."""
+    years = request.args.get("years", default=5, type=int)
+    try:
+        from services.financial_outlook import get_financial_outlook
+        tables = _get_tables()
+        orgs = tables["organizations"]
+        with get_engine().connect() as conn:
+            org_row = conn.execute(
+                select(orgs.c.id, orgs.c.org_abbrev)
+                .where(orgs.c.org_abbrev == org_abbrev)
+                .limit(1)
+            ).first()
+            if not org_row:
+                return jsonify(error="not_found",
+                               message=f"Organization '{org_abbrev}' not found"), 404
+            outlook = get_financial_outlook(conn, int(org_row._mapping["id"]), years)
+        outlook["org"] = {"id": int(org_row._mapping["id"]),
+                          "abbrev": org_row._mapping["org_abbrev"]}
+    except ValueError as e:
+        return jsonify(error="not_found", message=str(e)), 404
+    except SQLAlchemyError as e:
+        current_app.logger.exception("get_org_financial_outlook: db error")
+        return jsonify(error="database_error", message=str(e)), 500
+
+    return jsonify(outlook), 200
 
 
 @rosters_bp.get("/financial_summary")
