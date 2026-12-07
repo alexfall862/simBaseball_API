@@ -167,6 +167,15 @@ def _first_salary(salaries_json) -> Decimal:
     return Decimal(str(s[0])) if s else Decimal("0")
 
 
+def _salary_list(salaries_json) -> List[float]:
+    """Per-season salaries of an offer, unwrapped like ``_first_salary``."""
+    s = salaries_json
+    for _ in range(3):
+        if isinstance(s, (str, bytes)):
+            s = json.loads(s)
+    return [float(v) for v in (s or [])]
+
+
 def offer_commitment(bonus, salaries_json, include_salary: bool) -> Decimal:
     """What an offer reserves: its bonus, plus the first season's salary."""
     c = Decimal(str(bonus or 0))
@@ -1375,6 +1384,7 @@ def get_auction_board(
             "competing_teams": org_names,  # alphabetical, no amounts
             "my_offer": my_offer,
             "entered_week": int(a["entered_week"]),
+            "phase_started_week": int(a["phase_started_week"]),
             "auction_league_year_id": int(a["league_year_id"]),
             "initial_min_aav": float(a["initial_min_aav"]) if a.get("initial_min_aav") is not None else float(a["min_aav"]),
             "ask_decay_steps": int(a.get("ask_decay_steps") or 0),
@@ -1506,6 +1516,124 @@ def get_auction_detail(
     }
 
 
+# ── One club's offers ───────────────────────────────────────────────
+
+def get_org_offers(conn, org_id: int, league_year_id: int) -> Dict[str, Any]:
+    """
+    Every offer a club has made: on auctions still running (whatever year
+    they were stamped with) and on auctions of ``league_year_id`` that have
+    closed, so won / lost / failed offers stay visible after the board drops
+    the auction. Also the club's cash position: signing budget, what its
+    active offers hold, and what is left to commit.
+
+    Competitors are named, never priced, as on the board.
+    """
+    t = _t(conn)
+    auc_cols, offer_cols = t["auction"].c, t["offers"].c
+    outcome_sql = "a.outcome" if "outcome" in auc_cols else "NULL"
+    fail_sql = "o.fail_reason" if "fail_reason" in offer_cols else "NULL"
+
+    rows = conn.execute(sa_text(f"""
+        SELECT o.id AS offer_id, o.auction_id, o.years, o.bonus, o.total_value,
+               o.aav, o.salaries_json, o.level_id, o.status,
+               o.submitted_week, o.last_updated_week, {fail_sql} AS fail_reason,
+               a.player_id, a.phase, a.phase_started_week, a.entered_week,
+               a.min_aav, a.min_total_value, a.min_years, a.max_years,
+               a.war_at_entry, a.age_at_entry, a.league_year_id AS auction_league_year_id,
+               a.winning_offer_id, {outcome_sql} AS outcome,
+               p.firstname, p.lastname, p.ptype,
+               worg.org_abbrev AS winner_abbrev
+        FROM fa_auction_offers o
+        JOIN fa_auction a ON a.id = o.auction_id
+        JOIN simbbPlayers p ON p.id = a.player_id
+        LEFT JOIN fa_auction_offers wo ON wo.id = a.winning_offer_id
+        LEFT JOIN organizations worg ON worg.id = wo.org_id
+        WHERE o.org_id = :org
+          AND (a.phase IN ('open', 'listening', 'finalize') OR a.league_year_id = :ly)
+        ORDER BY o.id DESC
+    """), {"org": int(org_id), "ly": int(league_year_id)}).mappings().all()
+
+    # Who else is bidding on the auctions still running
+    live_ids = [int(r["auction_id"]) for r in rows
+                if r["phase"] in ("open", "listening", "finalize")]
+    rivals: Dict[int, List[str]] = {}
+    if live_ids:
+        for r in conn.execute(sa_text("""
+            SELECT o.auction_id, org.org_abbrev
+            FROM fa_auction_offers o
+            JOIN organizations org ON org.id = o.org_id
+            WHERE o.auction_id IN :ids AND o.status = 'active' AND o.org_id <> :org
+            ORDER BY org.org_abbrev
+        """).bindparams(bindparam("ids", expanding=True)),
+                {"ids": live_ids, "org": int(org_id)}).all():
+            rivals.setdefault(int(r[0]), []).append(r[1])
+
+    from services.player_demands import effective_offer_value, offer_value_settings
+    premium = offer_value_settings(conn)["bonus_value_premium"]
+    settings = _fa_settings(conn)
+
+    offers = []
+    for r in rows:
+        live = r["phase"] in ("open", "listening", "finalize")
+        holds = live and r["status"] == "active"
+        offers.append({
+            "offer_id": int(r["offer_id"]),
+            "auction_id": int(r["auction_id"]),
+            "player_id": int(r["player_id"]),
+            "player_name": f"{r['firstname']} {r['lastname']}".strip(),
+            "player_type": r["ptype"],
+            "age": int(r["age_at_entry"]),
+            "war": float(r["war_at_entry"]),
+            "status": r["status"],
+            "fail_reason": r["fail_reason"],
+            "years": int(r["years"]),
+            "bonus": float(r["bonus"]),
+            "salaries": _salary_list(r["salaries_json"]),
+            "total_value": float(r["total_value"]),
+            "aav": float(r["aav"]),
+            "level_id": int(r["level_id"]),
+            "offer_value": float(effective_offer_value(
+                Decimal(str(r["total_value"])) - Decimal(str(r["bonus"] or 0)),
+                r["bonus"] or 0, premium)),
+            # what this offer holds against the club's cash right now
+            "commitment": float(offer_commitment(
+                r["bonus"], r["salaries_json"], settings["include_salary"])) if holds else 0.0,
+            "submitted_week": int(r["submitted_week"]),
+            "last_updated_week": int(r["last_updated_week"]),
+            "auction": {
+                "phase": r["phase"],
+                "is_active": live,
+                "phase_started_week": int(r["phase_started_week"]),
+                "entered_week": int(r["entered_week"]),
+                "league_year_id": int(r["auction_league_year_id"]),
+                "min_aav": float(r["min_aav"]),
+                "min_total_value": float(r["min_total_value"]),
+                "min_years": int(r["min_years"]),
+                "max_years": int(r["max_years"]),
+                "competing_teams": rivals.get(int(r["auction_id"]), []) if live else [],
+                "outcome": r["outcome"],
+                "signed_with": r["winner_abbrev"] if not live else None,
+            },
+        })
+
+    from services.transactions import _get_signing_budget
+    available = _get_signing_budget(conn, int(org_id), int(league_year_id))
+    held = reserved_commitments(conn, int(org_id), include_salary=settings["include_salary"])
+    return {
+        "org_id": int(org_id),
+        "league_year_id": int(league_year_id),
+        "budget": {
+            "available": float(available),
+            "held": float(held),
+            # with reservation off, held offers do not reduce what can be bid
+            "free": float(available - held) if settings["reserve"] else float(available),
+            "reserves_offers": bool(settings["reserve"]),
+            "holds_first_salary": bool(settings["include_salary"]),
+        },
+        "offers": offers,
+    }
+
+
 # ── Free agent pool (paginated, fuzzed) ─────────────────────────────
 
 def get_free_agent_pool(
@@ -1567,9 +1695,30 @@ def get_free_agent_pool(
             "AND fa_f.phase IN ('open', 'listening', 'finalize'))"
         )
 
+    # Signing path and tier, by the same rule as waivers._derive_fa_type:
+    # 6+ MLB service years sign through an auction, everyone else signs at
+    # a tier price.
+    from services.waivers import FA_THRESHOLD
+    svc_sql = ("COALESCE((SELECT st_f.mlb_service_years FROM player_service_time st_f "
+               "WHERE st_f.player_id = p.id LIMIT 1), 0)")
+    tier_sql = {
+        "mlb_fa": f"AND {svc_sql} >= {int(FA_THRESHOLD)}",
+        "milb_fa": f"AND {svc_sql} < {int(FA_THRESHOLD)} AND c_last.current_level < 9",
+        "pre_arb": f"AND {svc_sql} < 3 AND c_last.current_level >= 9",
+        "arb": (f"AND {svc_sql} >= 3 AND {svc_sql} < {int(FA_THRESHOLD)} "
+                "AND c_last.current_level >= 9"),
+    }
+    if filters.get("fa_type") in tier_sql:
+        filter_clauses.append(tier_sql[filters["fa_type"]])
+    if filters.get("path") == "auction":
+        filter_clauses.append(tier_sql["mlb_fa"])
+    elif filters.get("path") == "sign":
+        filter_clauses.append(f"AND {svc_sql} < {int(FA_THRESHOLD)}")
+
     filter_sql = "\n        ".join(filter_clauses)
 
     # Sort
+    sort = {"name": "lastname", "ovr": "displayovr", "pos": "ptype"}.get(sort, sort)
     allowed_sorts = {
         "lastname", "firstname", "age", "ptype", "area", "displayovr",
     }
@@ -1710,6 +1859,9 @@ def get_free_agent_pool(
             auc.c.phase,
             auc.c.min_aav,
             auc.c.min_total_value,
+            auc.c.min_years,
+            auc.c.max_years,
+            auc.c.phase_started_week,
         )
         .where(and_(
             auc.c.player_id.in_(player_ids),
@@ -1744,6 +1896,8 @@ def get_free_agent_pool(
                     offers.c.org_id == viewing_org_id,
                 ))
             ).mappings().all()
+            from services.player_demands import effective_offer_value, offer_value_settings
+            vo_premium = offer_value_settings(conn)["bonus_value_premium"]
             for r in vo_rows:
                 viewer_offers[int(r["auction_id"])] = {
                     "offer_id": int(r["id"]),
@@ -1752,6 +1906,11 @@ def get_free_agent_pool(
                     "total_value": float(r["total_value"]),
                     "aav": float(r["aav"]),
                     "status": r["status"],
+                    "salaries": _salary_list(r["salaries_json"]),
+                    "level_id": int(r["level_id"]),
+                    "offer_value": float(effective_offer_value(
+                        Decimal(str(r["total_value"])) - Decimal(str(r["bonus"] or 0)),
+                        r["bonus"] or 0, vo_premium)),
                 }
 
     # Attach demand summaries
@@ -1812,6 +1971,10 @@ def get_free_agent_pool(
                 "auction_id": aid,
                 "phase": auc_data["phase"],
                 "min_aav": float(auc_data["min_aav"]),
+                "min_total_value": float(auc_data["min_total_value"]),
+                "min_years": int(auc_data["min_years"]),
+                "max_years": int(auc_data["max_years"]),
+                "phase_started_week": int(auc_data["phase_started_week"]),
                 "offer_count": offer_counts.get(aid, 0),
                 "my_offer": viewer_offers.get(aid),
             }
@@ -1997,7 +2160,7 @@ def get_free_agent_detail(
             select(t["auction"])
             .where(and_(
                 t["auction"].c.player_id == player_id,
-                t["auction"].c.league_year_id == league_year_id,
+                # an auction carried over from last season is still his auction
                 t["auction"].c.phase.in_(["open", "listening", "finalize"]),
             ))
         ).first()

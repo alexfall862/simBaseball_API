@@ -31,6 +31,24 @@ def auction_board():
     return jsonify(board)
 
 
+@fa_auction_bp.route("/fa-auction/my-offers", methods=["GET"])
+def my_offers():
+    """GET /fa-auction/my-offers?org_id=X&league_year_id=Y
+
+    One club's offers, including those on auctions that have closed, and
+    its cash position (available / held by active offers / free)."""
+    org_id = request.args.get("org_id", type=int)
+    league_year_id = request.args.get("league_year_id", type=int)
+    if not org_id or not league_year_id:
+        return jsonify({"error": "org_id and league_year_id required"}), 400
+
+    engine = get_engine()
+    from services.fa_auction import get_org_offers
+    with engine.connect() as conn:
+        result = get_org_offers(conn, org_id, league_year_id)
+    return jsonify(result)
+
+
 @fa_auction_bp.route("/fa-auction/<int:auction_id>", methods=["GET"])
 def auction_detail(auction_id):
     """GET /fa-auction/<id>?org_id=Y"""
@@ -358,6 +376,11 @@ def free_agent_pool():
         filters["area"] = request.args.get("area")
     if request.args.get("has_auction"):
         filters["has_auction"] = request.args.get("has_auction", "").lower() in ("1", "true", "yes")
+    # fa_type: mlb_fa | arb | pre_arb | milb_fa.  path: auction | sign.
+    if request.args.get("fa_type"):
+        filters["fa_type"] = request.args.get("fa_type")
+    if request.args.get("path"):
+        filters["path"] = request.args.get("path")
 
     engine = get_engine()
     from services.fa_auction import get_free_agent_pool

@@ -997,3 +997,17 @@ When an auction completes (finalize phase ends):
 - Board shows completed signings (read-only)
 - All offer/auction buttons disabled
 - Pool shows final spent/remaining breakdown
+
+---
+
+## Additions for the interface rewrite (2026-12-06)
+
+All additive; existing fields are unchanged.
+
+- `GET /ifa/board`:
+  - new top-level `rules`: `phase_duration_weeks`, `min_age`, `slot_values` (keyed `"1"`..`"5"`), `contract_years`, `salary_per_year`, `target_level`. Use these instead of hardcoding the contract terms;
+  - each auction has `phase_started_week`. It can change phase once `current_week - phase_started_week >= rules.phase_duration_weeks`;
+  - each auction has `my_offer_status`: the status of the viewer's offer whatever it is (`active`, `outbid`, `withdrawn`, `failed`, ...) or `null`. `my_offer` is still only the active offer, now with `status`.
+- `GET /ifa/offers/<org>`: each row gains `player_name`, `area`, `submitted_week`, `last_updated_week`, `phase_started_week`, `entered_week`, `competitors` (rival clubs still bidding, named and never priced) and `signed_with`.
+- `GET /ifa/auction/<id>`: gains `player_name` and `phase_started_week`.
+- `POST /ifa/auction/start`: an optional `bonus` places the club's opening offer in the same transaction (needs `org_id`). If the offer is rejected the auction is not created. The response then includes `offer`.

@@ -2216,7 +2216,7 @@ def _get_special_events(conn, ctx):
     Return active special events (WBC, All-Star, Playoffs) for the current
     league year so the frontend can render them.
     """
-    league_year_id = ctx.get("league_year_id")
+    league_year_id = ctx.get("current_league_year_id")
     if not league_year_id:
         return []
 

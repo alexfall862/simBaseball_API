@@ -117,6 +117,21 @@ def _slot_value_for_star(config, star: int) -> Decimal:
     return _cfg_dec(config, f"slot_{star}star", 100000)
 
 
+def get_ifa_rules(conn, config: Dict[str, str] = None) -> Dict[str, Any]:
+    """The window's rules as clubs need them: how long each auction phase
+    lasts, the minimum age, the slot value per star and the contract a
+    signed player gets. Same keys and fallbacks the engine itself reads."""
+    config = config if config is not None else get_ifa_config(conn)
+    return {
+        "phase_duration_weeks": _cfg_int(config, "phase_duration_weeks", 3),
+        "min_age": _cfg_int(config, "min_age", 16),
+        "slot_values": {str(n): float(_slot_value_for_star(config, n)) for n in range(1, 6)},
+        "contract_years": _cfg_int(config, "ifa_contract_years", 5),
+        "salary_per_year": float(_cfg_dec(config, "ifa_salary_per_year", 40000)),
+        "target_level": _cfg_int(config, "ifa_target_level", IFA_TARGET_LEVEL),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Star rankings for INTAM players
 # ---------------------------------------------------------------------------
@@ -1412,6 +1427,7 @@ def get_ifa_board(
     auctions_raw = conn.execute(text("""
         SELECT ia.id AS auction_id, ia.player_id, ia.phase,
                ia.star_rating, ia.slot_value, ia.entered_week,
+               ia.phase_started_week,
                p.*
         FROM ifa_auction ia
         JOIN simbbPlayers p ON p.id = ia.player_id
@@ -1422,6 +1438,18 @@ def get_ifa_board(
 
     from services.player_display import load_display_context, build_player_display
     display_ctx = load_display_context(conn)
+
+    # The viewer's own offer on each auction, whatever its status: an offer
+    # cut at the top-3 line is no longer 'active' but the club still needs
+    # to see that it was in the auction.
+    my_status = {}
+    if viewer_org_id:
+        my_status = {int(r[0]): r[1] for r in conn.execute(text("""
+            SELECT o.auction_id, o.status
+            FROM ifa_auction_offers o
+            JOIN ifa_auction ia ON ia.id = o.auction_id
+            WHERE o.org_id = :org AND ia.league_year_id = :ly
+        """), {"org": viewer_org_id, "ly": league_year_id}).all()}
 
     auctions = []
     for row in auctions_raw:
@@ -1444,7 +1472,7 @@ def get_ifa_board(
         for of in offers:
             om = of._mapping
             if viewer_org_id and int(om["org_id"]) == viewer_org_id:
-                my_offer = {"bonus": float(om["bonus"])}
+                my_offer = {"bonus": float(om["bonus"]), "status": "active"}
             else:
                 if om["team_abbrev"]:
                     competitor_orgs.append(om["team_abbrev"])
@@ -1459,9 +1487,11 @@ def get_ifa_board(
         pd["star_rating"] = int(m["star_rating"])
         pd["slot_value"] = float(m["slot_value"])
         pd["entered_week"] = int(m["entered_week"])
+        pd["phase_started_week"] = int(m["phase_started_week"])
         pd["active_offers"] = active_count
         pd["competitors"] = competitor_orgs
         pd["my_offer"] = my_offer
+        pd["my_offer_status"] = my_status.get(auction_id)
         auctions.append(pd)
 
     # Apply fog-of-war and enrich with scouting/positions
@@ -1470,6 +1500,7 @@ def get_ifa_board(
     return {
         "state": state,
         "pool": pool_status,
+        "rules": get_ifa_rules(conn),
         "auctions": auctions,
     }
 
@@ -1519,6 +1550,7 @@ def get_ifa_auction_detail(
         "player_id": int(m["player_id"]),
         "firstName": m["firstName"],
         "lastName": m["lastName"],
+        "player_name": f"{m['firstName']} {m['lastName']}".strip(),
         "age": int(m["age"]),
         "ptype": m["ptype"],
         "area": m["area"],
@@ -1526,6 +1558,7 @@ def get_ifa_auction_detail(
         "star_rating": int(m["star_rating"]),
         "slot_value": float(m["slot_value"]),
         "entered_week": int(m["entered_week"]),
+        "phase_started_week": int(m["phase_started_week"]),
         "winning_offer_id": int(m["winning_offer_id"]) if m["winning_offer_id"] else None,
         "offers": offers,
     }
@@ -1538,13 +1571,30 @@ def get_org_ifa_offers(
     rows = conn.execute(text("""
         SELECT o.*, ia.player_id, ia.phase AS auction_phase,
                ia.star_rating, ia.slot_value,
-               p.firstName, p.lastName, p.age, p.ptype
+               ia.phase_started_week, ia.entered_week,
+               p.firstName, p.lastName, p.age, p.ptype, p.area,
+               worg.org_abbrev AS winner_abbrev
         FROM ifa_auction_offers o
         JOIN ifa_auction ia ON ia.id = o.auction_id
         JOIN simbbPlayers p ON p.id = ia.player_id
+        LEFT JOIN ifa_auction_offers wo ON wo.id = ia.winning_offer_id
+        LEFT JOIN organizations worg ON worg.id = wo.org_id
         WHERE o.org_id = :org AND ia.league_year_id = :ly
         ORDER BY o.bonus DESC
     """), {"org": org_id, "ly": league_year_id}).all()
+
+    # Rival clubs still bidding on each auction: named, never priced.
+    rivals: Dict[int, List[str]] = {}
+    for r in conn.execute(text("""
+        SELECT o.auction_id, org.org_abbrev
+        FROM ifa_auction_offers o
+        JOIN ifa_auction ia ON ia.id = o.auction_id
+        JOIN organizations org ON org.id = o.org_id
+        WHERE ia.league_year_id = :ly AND o.status = 'active' AND o.org_id <> :org
+          AND o.auction_id IN (SELECT auction_id FROM ifa_auction_offers WHERE org_id = :org)
+        ORDER BY org.org_abbrev
+    """), {"org": org_id, "ly": league_year_id}).all():
+        rivals.setdefault(int(r[0]), []).append(r[1])
 
     return [{
         "offer_id": int(r._mapping["id"]),
@@ -1552,11 +1602,19 @@ def get_org_ifa_offers(
         "player_id": int(r._mapping["player_id"]),
         "firstName": r._mapping["firstName"],
         "lastName": r._mapping["lastName"],
+        "player_name": f"{r._mapping['firstName']} {r._mapping['lastName']}".strip(),
         "age": int(r._mapping["age"]),
         "ptype": r._mapping["ptype"],
+        "area": r._mapping["area"],
         "bonus": float(r._mapping["bonus"]),
         "status": r._mapping["status"],
+        "submitted_week": int(r._mapping["submitted_week"]),
+        "last_updated_week": int(r._mapping["last_updated_week"]),
         "auction_phase": r._mapping["auction_phase"],
+        "phase_started_week": int(r._mapping["phase_started_week"]),
+        "entered_week": int(r._mapping["entered_week"]),
         "star_rating": int(r._mapping["star_rating"]),
         "slot_value": float(r._mapping["slot_value"]),
+        "competitors": rivals.get(int(r._mapping["auction_id"]), []),
+        "signed_with": r._mapping["winner_abbrev"],
     } for r in rows]

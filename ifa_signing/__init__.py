@@ -152,32 +152,50 @@ def ifa_eligible():
 
 @ifa_signing_bp.route("/ifa/auction/start", methods=["POST"])
 def ifa_start_auction():
-    """POST /ifa/auction/start {player_id, league_year_id, org_id}
+    """POST /ifa/auction/start {player_id, league_year_id, org_id, bonus?}
 
     A club action: the club showing interest opens the auction. Checked by
-    the club token (X-Org-Token, ORG_TOKEN_MODE) like free agency offers."""
+    the club token (X-Org-Token, ORG_TOKEN_MODE) like free agency offers.
+
+    With ``bonus`` the club's opening offer is placed in the same
+    transaction, so a rejected offer leaves no empty auction behind. The
+    response then carries the offer under ``offer``."""
     data = request.get_json(force=True)
     for field in ("player_id", "league_year_id"):
         if field not in data:
             return jsonify({"error": f"Missing field: {field}"}), 400
+    opening_bonus = data.get("bonus")
+    if opening_bonus is not None and not data.get("org_id"):
+        return jsonify({"error": "org_id required to open with an offer"}), 400
     from services.org_auth import check_org_request
     denied = check_org_request(data.get("org_id"))
     if denied:
         return denied
 
     engine = get_engine()
-    from services.ifa_signing import start_ifa_auction, get_ifa_state
+    from services.ifa_signing import start_ifa_auction, submit_ifa_offer, get_ifa_state
 
     try:
         with engine.begin() as conn:
             state = get_ifa_state(conn, data["league_year_id"])
+            current_week = state.get("current_week", 1)
             result = start_ifa_auction(
                 conn,
                 player_id=data["player_id"],
                 league_year_id=data["league_year_id"],
-                current_week=state.get("current_week", 1),
+                current_week=current_week,
                 org_id=data.get("org_id"),
             )
+            if opening_bonus is not None:
+                result["offer"] = submit_ifa_offer(
+                    conn,
+                    auction_id=result["auction_id"],
+                    org_id=data["org_id"],
+                    bonus=Decimal(str(opening_bonus)),
+                    league_year_id=data["league_year_id"],
+                    current_week=current_week,
+                    executed_by=data.get("executed_by", "user"),
+                )
         return jsonify(result)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400

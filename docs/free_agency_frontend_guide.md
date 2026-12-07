@@ -1473,3 +1473,20 @@ Player under contract
                                 ├─ level 9, svc < 3 → FA pool (fa_type: "pre_arb")
                                 └─ level < 9 → FA pool (fa_type: "milb_fa")
 ```
+
+---
+
+## Additions for the interface rewrite (2026-12-06)
+
+All additive; existing fields are unchanged.
+
+- `GET /fa-auction/my-offers?org_id=&league_year_id=` returns `{org_id, league_year_id, budget, offers[]}`.
+  - `budget`: `available` (the signing budget), `held` (what the club's active offers reserve), `free` (what `submit_offer` will still accept), `reserves_offers`, `holds_first_salary`.
+  - `offers[]`: the club's offers on every auction still running, plus auctions of `league_year_id` that have closed, so `won`, `lost` and `failed` offers stay visible. Each has the offer terms (`years`, `bonus`, `salaries`, `total_value`, `aav`, `level_id`, `offer_value`, `status`, `fail_reason`, `commitment`) and an `auction` block (`phase`, `is_active`, `phase_started_week`, the ask, `competing_teams`, `outcome`, `signed_with`).
+- `GET /fa-auction/board`: each row now has `phase_started_week`. An auction moves at the next round only if the round number is greater than it.
+- `GET /fa-auction/free-agent-pool`:
+  - new filters `path=auction|sign` and `fa_type=mlb_fa|arb|pre_arb|milb_fa`, applied before pagination;
+  - `sort` also accepts `name`, `ovr` and `pos`;
+  - `auction` gains `min_total_value`, `min_years`, `max_years`, `phase_started_week`;
+  - `auction.my_offer` gains `salaries`, `level_id`, `offer_value`.
+- `GET /fa-auction/player-detail/<id>`: `auction` is now filled for an auction carried over from an earlier league year.

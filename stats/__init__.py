@@ -2071,7 +2071,7 @@ def player_career(player_id: int):
                                message=f"Player {player_id} not found"), 404
 
             bat_rows = conn.execute(sa_text("""
-                SELECT bs.league_year_id, ly.season,
+                SELECT bs.league_year_id, ly.league_year AS season,
                        tm.team_abbrev, tm.team_level,
                        bs.games, bs.at_bats, bs.runs, bs.hits, bs.doubles_hit,
                        bs.triples, bs.home_runs, bs.inside_the_park_hr,
@@ -2082,11 +2082,11 @@ def player_career(player_id: int):
                 JOIN teams tm ON tm.id = bs.team_id
                 JOIN league_years ly ON ly.id = bs.league_year_id
                 WHERE bs.player_id = :pid
-                ORDER BY ly.season, tm.team_level
+                ORDER BY ly.league_year, tm.team_level
             """), {"pid": player_id}).mappings().all()
 
             pit_rows = conn.execute(sa_text("""
-                SELECT ps.league_year_id, ly.season,
+                SELECT ps.league_year_id, ly.league_year AS season,
                        tm.team_abbrev, tm.team_level,
                        ps.games, ps.games_started, ps.wins, ps.losses, ps.saves,
                        ps.holds, ps.blown_saves, ps.quality_starts,
@@ -2099,7 +2099,7 @@ def player_career(player_id: int):
                 JOIN teams tm ON tm.id = ps.team_id
                 JOIN league_years ly ON ly.id = ps.league_year_id
                 WHERE ps.player_id = :pid
-                ORDER BY ly.season, tm.team_level
+                ORDER BY ly.league_year, tm.team_level
             """), {"pid": player_id}).mappings().all()
 
         def _bat_row(r):
