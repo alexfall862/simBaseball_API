@@ -292,7 +292,8 @@ def process_expired_waivers(
     Called from advance_week() and end_regular_season().
 
     - If bids exist: worst-record org wins, contract transfers (full, 0% retention)
-    - If no bids: contract finished, player enters FA pool with tier-based demand
+    - If no bids: the player enters the FA pool with a tier-based demand (or an
+      auction); his contract stays on the releasing club's books as dead money
     """
     t = _t(conn)
     wc = t["waiver_claims"]
@@ -428,11 +429,12 @@ def _resolve_waiver_cleared(
     last_level = claim["last_level"]
     service_years = claim["service_years"]
 
-    # Finish the old contract (dead money stays on old org's books)
-    conn.execute(
-        update(contracts).where(contracts.c.id == contract_id)
-        .values(isFinished=1)
-    )
+    # The contract is NOT finished: the release already made the old club's
+    # shares non-holder, so the player is a free agent everywhere a holder is
+    # asked for, while the weekly books keep charging the old club his salary
+    # until the contract runs out (dead money). End Season advances the
+    # contract and finishes it after its last year. Finishing it here, as
+    # this used to, made a cut player free the moment he cleared waivers.
 
     # Update waiver claim record FIRST — ensures the player is never stuck
     # with an "active" waiver if the auction entry fails below
@@ -454,7 +456,7 @@ def _resolve_waiver_cleared(
 
     fa_type = _derive_fa_type(last_level, service_years)
     log.info(
-        "waiver_cleared: waiver=%d player=%d fa_type=%s contract=%d finished",
+        "waiver_cleared: waiver=%d player=%d fa_type=%s contract=%d stays on the books",
         waiver_id, player_id, fa_type, contract_id,
     )
     return {

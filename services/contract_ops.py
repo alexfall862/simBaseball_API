@@ -593,8 +593,25 @@ def process_end_of_season(conn, league_year_id: int,
             conn.execute(
                 update(c).where(c.c.id == contract_id).values(isFinished=1, isActive=0)
             )
-            fa_player_ids.append(player_id)
-            summary["became_free_agents"] += 1
+            # A contract with no holder is dead money from a release or a
+            # buyout. If its player has signed with a club since, it simply
+            # ends; only a player nobody holds goes to the auction.
+            held_elsewhere = conn.execute(
+                select(func.count())
+                .select_from(
+                    c.join(d, d.c.contractID == c.c.id)
+                    .join(s, s.c.contractDetailsID == d.c.id)
+                )
+                .where(and_(
+                    c.c.playerID == player_id,
+                    c.c.isFinished == 0,
+                    c.c.id != contract_id,
+                    s.c.isHolder == 1,
+                ))
+            ).scalar_one()
+            if holder_org or not held_elsewhere:
+                fa_player_ids.append(player_id)
+                summary["became_free_agents"] += 1
 
     # ── Step 3b: Graduation (HS / college seniors, INTAM) ────────────
     try:

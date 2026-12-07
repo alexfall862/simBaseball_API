@@ -1627,6 +1627,21 @@ def player_stats(player_id: int):
 # Injuries
 # ---------------------------------------------------------------------------
 
+def _injury_effects(raw):
+    """An injury event's rating multipliers ({"contact": 0.7, ...}) from malus_json."""
+    import json
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning("injury event has unreadable malus_json: %r", raw)
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 @stats_bp.get("/injuries")
 def injury_report():
     """
@@ -1635,6 +1650,9 @@ def injury_report():
     on advance_week; historical data lives in player_injury_events.
 
     Query params: league_year_id, org_id, team_id
+
+    league_year_id is the season the injury HAPPENED in. An injury carries
+    over into the next season, so leave it out to see everyone hurt today.
     """
     from sqlalchemy import text as sa_text
 
@@ -1663,8 +1681,10 @@ def injury_report():
             rows = conn.execute(sa_text(f"""
                 SELECT pis.player_id, pis.weeks_remaining,
                        p.firstName, p.lastName,
+                       p.ptype,
                        it.name AS injury_name, it.code AS injury_code,
                        pie.weeks_assigned, pie.league_year_id,
+                       pie.source, pie.malus_json,
                        t.id AS team_id, t.team_abbrev AS team_abbrev, t.orgID AS org_id,
                        c.current_level, c.onIR
                 FROM player_injury_state pis
@@ -1695,6 +1715,11 @@ def injury_report():
             "injury_code": r["injury_code"],
             "weeks_remaining": int(r["weeks_remaining"]),
             "weeks_assigned": int(r["weeks_assigned"]) if r["weeks_assigned"] else 0,
+            "status": "injured",
+            "ptype": r["ptype"],
+            "source": r["source"],
+            "effects": _injury_effects(r["malus_json"]),
+            "league_year_id": int(r["league_year_id"]) if r["league_year_id"] else None,
         } for r in rows]
 
         return jsonify(injuries=injuries, total=len(injuries)), 200
@@ -1707,15 +1732,29 @@ def injury_report():
 @stats_bp.get("/injuries/history")
 def injury_history():
     """
-    Injury history from player_injury_events.
+    Injury history from player_injury_events, newest first.
 
-    Query params: league_year_id, player_id, org_id
+    Query params: league_year_id, player_id, org_id, team_id, level,
+    level_min, level_max, status ('active' | 'healed'), page, page_size.
+
+    org_id, team_id and the levels describe where the player is NOW, not where
+    he was hurt. Without page_size every matching event is returned, as
+    before; with it (at most 500) one page is, and `total` counts them all.
     """
     from sqlalchemy import text as sa_text
 
     league_year_id = request.args.get("league_year_id", type=int)
     player_id = request.args.get("player_id", type=int)
     org_id = request.args.get("org_id", type=int)
+    team_id = request.args.get("team_id", type=int)
+    level = request.args.get("level", type=int)
+    level_min = request.args.get("level_min", type=int)
+    level_max = request.args.get("level_max", type=int)
+    status = request.args.get("status")
+    page_size = request.args.get("page_size", type=int)
+    page = max(1, request.args.get("page", default=1, type=int))
+    if status not in (None, "", "active", "healed"):
+        return jsonify(error="validation", message="status must be 'active' or 'healed'"), 400
 
     where_parts = []
     params = {}
@@ -1729,23 +1768,29 @@ def injury_history():
     if org_id:
         where_parts.append("cts.orgID = :oid")
         params["oid"] = org_id
+    if team_id:
+        where_parts.append("t.id = :tid")
+        params["tid"] = team_id
+    if level:
+        where_parts.append("c.current_level = :level")
+        params["level"] = level
+    if level_min:
+        where_parts.append("c.current_level >= :level_min")
+        params["level_min"] = level_min
+    if level_max:
+        where_parts.append("c.current_level <= :level_max")
+        params["level_max"] = level_max
+    if status == "active":
+        where_parts.append("pie.weeks_remaining > 0")
+    elif status == "healed":
+        where_parts.append("pie.weeks_remaining <= 0")
 
     where_sql = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
-
-    engine = get_engine()
-    try:
-        with engine.connect() as conn:
-            rows = conn.execute(sa_text(f"""
-                SELECT pie.id, pie.player_id, pie.league_year_id,
-                       pie.weeks_assigned, pie.weeks_remaining,
-                       pie.created_at,
-                       p.firstName, p.lastName,
-                       it.name AS injury_name, it.code AS injury_code,
-                       t.id AS team_id, t.team_abbrev AS team_abbrev,
-                       c.current_level, c.onIR
+    from_sql = """
                 FROM player_injury_events pie
                 JOIN simbbPlayers p ON p.id = pie.player_id
                 LEFT JOIN injury_types it ON it.id = pie.injury_type_id
+                LEFT JOIN gamelist gl ON gl.id = pie.gamelist_id
                 LEFT JOIN contracts c ON c.playerID = pie.player_id
                     AND c.isActive = 1
                 LEFT JOIN contractDetails cd ON cd.contractID = c.id
@@ -1754,8 +1799,33 @@ def injury_history():
                     AND cts.isHolder = 1
                 LEFT JOIN teams t ON t.orgID = cts.orgID
                     AND t.team_level = c.current_level
+    """
+    limit_sql = ""
+    if page_size:
+        page_size = max(1, min(page_size, 500))
+        limit_sql = " LIMIT :limit OFFSET :offset"
+
+    engine = get_engine()
+    try:
+        with engine.connect() as conn:
+            total = None
+            if page_size:
+                total = int(conn.execute(sa_text(
+                    f"SELECT COUNT(*) {from_sql} {where_sql}"), params).scalar() or 0)
+                params = {**params, "limit": page_size, "offset": (page - 1) * page_size}
+            rows = conn.execute(sa_text(f"""
+                SELECT pie.id, pie.player_id, pie.league_year_id,
+                       pie.weeks_assigned, pie.weeks_remaining,
+                       pie.created_at, pie.source, pie.malus_json,
+                       p.firstName, p.lastName, p.ptype,
+                       it.name AS injury_name, it.code AS injury_code,
+                       gl.season_week, gl.season_subweek,
+                       t.id AS team_id, t.team_abbrev AS team_abbrev, t.orgID AS org_id,
+                       c.current_level, c.onIR
+                {from_sql}
                 {where_sql}
-                ORDER BY pie.created_at DESC
+                ORDER BY pie.created_at DESC, pie.id DESC
+                {limit_sql}
             """), params).mappings().all()
 
         events = [{
@@ -1771,8 +1841,18 @@ def injury_history():
             "weeks_assigned": int(r["weeks_assigned"]) if r["weeks_assigned"] else 0,
             "weeks_remaining": int(r["weeks_remaining"]) if r["weeks_remaining"] else 0,
             "created_at": str(r["created_at"]) if r["created_at"] else None,
+            "team_id": int(r["team_id"]) if r["team_id"] else None,
+            "org_id": int(r["org_id"]) if r["org_id"] else None,
+            "ptype": r["ptype"],
+            "source": r["source"],
+            "status": "active" if (r["weeks_remaining"] or 0) > 0 else "healed",
+            "effects": _injury_effects(r["malus_json"]),
+            "season_week": int(r["season_week"]) if r["season_week"] is not None else None,
+            "season_subweek": r["season_subweek"],
         } for r in rows]
 
+        if page_size:
+            return jsonify(events=events, total=total, page=page, page_size=page_size), 200
         return jsonify(events=events, total=len(events)), 200
 
     except SQLAlchemyError as e:

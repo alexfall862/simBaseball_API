@@ -286,13 +286,20 @@ def enter_auction(
     else:
         reopen_id = None
 
-    # Finish any lingering active contracts — a player entering the auction
-    # should not have an unfinished contract (can happen with orphan sweep
-    # or season wipe where the release/waiver path was incomplete)
+    # Finish any contract a club still HOLDS him on — a player entering the
+    # auction should not be on a roster (can happen with orphan sweep or
+    # season wipe where the release/waiver path was incomplete). A released
+    # contract has no holder and is left alone: it is dead money the
+    # releasing club keeps paying.
     conn.execute(
         sa_text("""
             UPDATE contracts SET isFinished = 1, isActive = 0
             WHERE playerID = :pid AND isFinished = 0
+              AND EXISTS (
+                  SELECT 1 FROM contractDetails cd
+                  JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id
+                  WHERE cd.contractID = contracts.id AND cts.isHolder = 1
+              )
         """),
         {"pid": player_id},
     )
@@ -453,7 +460,9 @@ def submit_offer(
     if bonus > budget:
         raise ValueError(f"Bonus ({bonus}) exceeds available budget ({budget})")
     st = _fa_settings(conn)
-    if st["reserve"]:
+    # Cash limits bonuses, not offers: a club with no cash (or less than
+    # none) may still offer a contract with no bonus.
+    if st["reserve"] and Decimal(str(bonus)) > 0:
         need = Decimal(str(bonus)) + (Decimal(str(salaries[0])) if st["include_salary"] else Decimal("0"))
         reserved = reserved_commitments(conn, org_id, exclude_auction_id=auction_id,
                                         include_salary=st["include_salary"])

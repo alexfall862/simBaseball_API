@@ -28,7 +28,6 @@ Attendance doesn't change overnight. It takes sustained winning (or losing) to s
 | | Gate revenue | Attendance, ticket prices | Moderate |
 | | TV/Media deals | Market size, league deals | Large |
 | | Merchandise | Star players, winning | Small |
-| | Revenue sharing | League-wide redistribution | Varies |
 :::
 
 ## Winning and the Financial Cycle
@@ -50,7 +49,7 @@ The key to breaking out of a losing cycle is the draft. Cheap, controllable youn
 :::
 
 :::detail title="Advanced: Market size effects"
-Market size creates a structural advantage for some teams. A big-market team generating $150M in revenue has far more flexibility than a small-market team generating $80M. Revenue sharing narrows this gap, but doesn't eliminate it.
+Market size creates a structural advantage for some teams. A big-market team generating $150M in revenue has far more flexibility than a small-market team generating $80M. There is no revenue sharing to narrow that gap.
 
 Small-market teams succeed by being more efficient — developing talent through the draft, making smart trades, and timing their free agency spending to coincide with a competitive window.
 :::

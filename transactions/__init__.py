@@ -310,18 +310,23 @@ def api_buyout():
         return err
     lyid = _league_year_id_from_body(body)
     gwid = body.get("game_week_id") or request.args.get("game_week_id", type=int)
-    if not lyid or not gwid:
-        return jsonify(error="missing_fields", fields=["league_year_id", "game_week_id"]), 400
+    if not lyid:
+        return jsonify(error="missing_fields", fields=["league_year_id"]), 400
     try:
         engine = get_engine()
         with engine.begin() as conn:
+            # The offseason has no game week (buyout_player books the buyout
+            # without one); in season the week is still required.
+            from services.league_calendar import is_offseason
+            if not gwid and not is_offseason(conn):
+                return jsonify(error="missing_fields", fields=["game_week_id"]), 400
             result = buyout_player(
                 conn,
                 contract_id=int(body["contract_id"]),
                 org_id=int(body["org_id"]),
                 buyout_amount=Decimal(str(body["buyout_amount"])),
                 league_year_id=int(lyid),
-                game_week_id=int(gwid),
+                game_week_id=int(gwid) if gwid else None,
                 executed_by=body.get("executed_by"),
             )
         return jsonify(result), 200

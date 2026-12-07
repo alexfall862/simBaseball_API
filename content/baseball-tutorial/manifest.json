@@ -603,15 +603,15 @@
       "id": "financials",
       "title": "Financials",
       "icon": "bank",
-      "description": "Budgets, salary cap, and financial management",
+      "description": "Cash, payroll, and financial management",
       "order": 12,
       "leagueFilter": "MLB",
       "articles": [
         {
           "id": "salary-cap",
           "file": "financials/salary-cap.md",
-          "title": "Salary Cap & Budget",
-          "summary": "How team budgets, luxury tax, and revenue sharing work",
+          "title": "Cash, Payroll & Budget",
+          "summary": "Where a club's money comes from and goes, and what cash does and does not limit",
           "order": 1,
           "tags": [
             "beginner",
