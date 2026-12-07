@@ -11,6 +11,64 @@ All endpoints are under `/api/v1`. All IFA endpoints are prefixed `/ifa/`.
 > - **Club token:** starting an auction (`POST /ifa/auction/start`, send `org_id`), offering and withdrawing are club actions and take the club's `X-Org-Token` header, as free agency offers do (401 when the server enforces it). Starting an auction is no longer admin-only.
 > - Contracts are 5 years at $40,000 a year at level 4, as before.
 
+> **Updated 2026-12-07.**
+> - **Use `GET /ifa/prospects`, not `GET /ifa/eligible`,** to list players. `/ifa/eligible` returns the whole pool in one response (about 5,900 players, 17 MB) and is kept only for old clients. See [Prospects](#prospects).
+> - **Shortlist:** `GET /ifa/shortlist/<org_id>` and `POST /ifa/shortlist`. Needs `migrations/season2_ifa_shortlist.sql`; until it is applied the list is empty, `shortlist_installed` is false and the POST answers 400.
+> - `/scouting/intam-board/*` and `/scouting/intam-signings` never existed. The shortlist replaces the first; `GET /ifa/history` (now with `player_name`, `area`, `winner_org_id`) is the second.
+> - If fog of war cannot be applied, the board, eligible and prospects routes now fail (500) instead of returning true ratings.
+
+## Prospects
+
+```
+GET /api/v1/ifa/prospects?league_year_id={id}&viewing_org_id={orgId}
+```
+
+One page of the players a club can sign this window: INTAM players of signing age, less those already signed or expired this year.
+
+| Param | Meaning |
+|---|---|
+| `page`, `per_page` | default 1 and 50; `per_page` at most 100 |
+| `ptype` | `Pitcher` or `Position` |
+| `stars` | 1 to 5 |
+| `area` | country, exactly as in `areas` |
+| `search` | part of the player's name |
+| `min_age`, `max_age` | |
+| `status` | `available` (no live auction), `auction` (has one), `shortlist` (on the viewer's shortlist) |
+| `sort` | `stars` (default, best first), `name`, `age`, `area` |
+| `direction` | `asc` or `desc` |
+
+The list cannot be sorted by a rating or a potential: ordering by the true value would give away what fog of war hides. An unknown value for `sort`, `status`, `direction` or `ptype` is a 400.
+
+```json
+{
+  "players": [{
+    "player_id": 75635, "listed_position": "1B", "star_rating": 5, "slot_value": 5000000.0,
+    "displayovr": 80,
+    "bio": {"firstname": "…", "lastname": "…", "age": 22, "ptype": "Position", "area": "Venezuela", "…": "…"},
+    "ratings": {"contact_display": "A-", "…": "…"},
+    "potentials": {"contact_pot": "A-", "pendurance_pot": "?", "…": "…"},
+    "visibility_context": {"attributes_precise": false, "potentials_precise": false, "…": "…"},
+    "auction": {"auction_id": 101, "phase": "open", "phase_started_week": 4, "entered_week": 4,
+                "active_offers": 2, "my_offer": {"bonus": 5400000.0, "status": "active"}},
+    "shortlisted": true
+  }],
+  "total": 5860, "page": 1, "per_page": 50, "pages": 118,
+  "areas": ["Aruba", "Australia", "…"],
+  "shortlist_installed": true
+}
+```
+
+`auction` is null when no club has opened one. `my_offer` is the viewer's own offer whatever its status, or null.
+
+## Shortlist
+
+```
+GET  /api/v1/ifa/shortlist/{orgId}          → {"org_id": 1, "installed": true, "player_ids": [75635, …]}
+POST /api/v1/ifa/shortlist                  {"org_id": 1, "player_id": 75635, "on": true}
+```
+
+`on: false` takes the player off. The POST is a club action (`X-Org-Token`). A shortlist is not tied to a league year: a prospect nobody signs stays on it.
+
 ---
 
 ## Table of Contents

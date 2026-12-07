@@ -148,6 +148,86 @@ def ifa_eligible():
     return jsonify(players)
 
 
+# ── Prospects, a page at a time ───────────────────────────────────────
+
+@ifa_signing_bp.route("/ifa/prospects", methods=["GET"])
+def ifa_prospects():
+    """GET /ifa/prospects?league_year_id=X&viewing_org_id=Y
+
+    The eligible pool with paging, filters and ordering, instead of
+    /ifa/eligible's whole list. Optional: page, per_page (at most 100),
+    ptype, stars, area, search, min_age, max_age,
+    status (available | auction | shortlist), sort (stars | name | age |
+    area), direction (asc | desc)."""
+    league_year_id = request.args.get("league_year_id", type=int)
+    viewing_org_id = request.args.get("viewing_org_id", type=int)
+    if not league_year_id:
+        return jsonify({"error": "league_year_id required"}), 400
+    if not viewing_org_id:
+        return jsonify(error="missing_param",
+                       message="viewing_org_id query param is required"), 400
+
+    engine = get_engine()
+    from services.ifa_signing import get_ifa_prospects
+    try:
+        with engine.connect() as conn:
+            result = get_ifa_prospects(
+                conn, league_year_id, viewing_org_id,
+                page=request.args.get("page", default=1, type=int),
+                per_page=request.args.get("per_page", default=50, type=int),
+                ptype=request.args.get("ptype"),
+                stars=request.args.get("stars", type=int),
+                area=request.args.get("area"),
+                search=request.args.get("search"),
+                min_age=request.args.get("min_age", type=int),
+                max_age=request.args.get("max_age", type=int),
+                status=request.args.get("status"),
+                sort=request.args.get("sort", default="stars"),
+                direction=request.args.get("direction"),
+            )
+        return jsonify(result)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+# ── Shortlist ─────────────────────────────────────────────────────────
+
+@ifa_signing_bp.route("/ifa/shortlist/<int:org_id>", methods=["GET"])
+def ifa_shortlist(org_id):
+    """GET /ifa/shortlist/<org_id> — the player ids a club has shortlisted."""
+    engine = get_engine()
+    from services.ifa_signing import get_ifa_shortlist_ids, shortlist_installed
+    with engine.connect() as conn:
+        return jsonify(org_id=org_id, installed=shortlist_installed(conn),
+                       player_ids=get_ifa_shortlist_ids(conn, org_id))
+
+
+@ifa_signing_bp.route("/ifa/shortlist", methods=["POST"])
+def ifa_set_shortlist():
+    """POST /ifa/shortlist {org_id, player_id, on}
+
+    A club action, checked by the club token like an offer. ``on`` false
+    takes the player off; it defaults to true."""
+    data = request.get_json(force=True)
+    for field in ("org_id", "player_id"):
+        if field not in data:
+            return jsonify({"error": f"Missing field: {field}"}), 400
+    from services.org_auth import check_org_request
+    denied = check_org_request(data.get("org_id"))
+    if denied:
+        return denied
+
+    engine = get_engine()
+    from services.ifa_signing import set_ifa_shortlist
+    try:
+        with engine.begin() as conn:
+            result = set_ifa_shortlist(conn, int(data["org_id"]), int(data["player_id"]),
+                                       bool(data.get("on", True)))
+        return jsonify(result)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
 # ── Start auction ─────────────────────────────────────────────────────
 
 @ifa_signing_bp.route("/ifa/auction/start", methods=["POST"])

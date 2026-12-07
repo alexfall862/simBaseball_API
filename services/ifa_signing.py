@@ -435,7 +435,7 @@ def get_all_ifa_pools(conn, league_year_id: int) -> List[Dict[str, Any]]:
 def get_ifa_auction_history(conn, league_year_id: int) -> List[Dict[str, Any]]:
     """Return completed and expired auctions for a league year (admin view)."""
     rows = conn.execute(text("""
-        SELECT ia.*, p.firstName, p.lastName, p.age, p.ptype,
+        SELECT ia.*, p.firstName, p.lastName, p.age, p.ptype, p.area,
                wo.org_id AS winner_org_id, wo.bonus AS winning_bonus,
                worg.org_abbrev AS winner_abbrev
         FROM ifa_auction ia
@@ -458,6 +458,9 @@ def get_ifa_auction_history(conn, league_year_id: int) -> List[Dict[str, Any]]:
         "slot_value": float(r._mapping["slot_value"]),
         "winner_abbrev": r._mapping["winner_abbrev"],
         "winning_bonus": float(r._mapping["winning_bonus"]) if r._mapping["winning_bonus"] else None,
+        "player_name": f"{r._mapping['firstName']} {r._mapping['lastName']}".strip(),
+        "area": r._mapping["area"],
+        "winner_org_id": int(r._mapping["winner_org_id"]) if r._mapping["winner_org_id"] else None,
     } for r in rows]
 
 
@@ -510,6 +513,224 @@ def get_ifa_eligible_players(
 
 
 # ---------------------------------------------------------------------------
+# Prospects: the eligible pool a page at a time, and each club's shortlist
+# ---------------------------------------------------------------------------
+
+PROSPECTS_MAX_PER_PAGE = 100
+
+# What the prospects list can be ordered by. Never a rating or a potential:
+# ordering by the true value would give away what fog of war hides.
+_PROSPECT_SORTS = {
+    "stars": "COALESCE(p.recruit_stars, 0)",
+    "name": "p.lastName",
+    "age": "p.age",
+    "area": "p.area",
+}
+PROSPECT_STATUSES = ("available", "auction", "shortlist")
+
+_LIVE_PHASES = "('open', 'listening', 'finalize')"
+
+
+def shortlist_installed(conn) -> bool:
+    """True once migrations/season2_ifa_shortlist.sql has been applied."""
+    return conn.execute(text("""
+        SELECT COUNT(*) FROM information_schema.tables
+        WHERE table_schema = DATABASE() AND table_name = 'ifa_shortlist'
+    """)).scalar() == 1
+
+
+def get_ifa_shortlist_ids(conn, org_id: int) -> List[int]:
+    """The players a club has shortlisted; empty before the table exists."""
+    if not shortlist_installed(conn):
+        return []
+    return [int(r[0]) for r in conn.execute(text(
+        "SELECT player_id FROM ifa_shortlist WHERE org_id = :org ORDER BY player_id"
+    ), {"org": int(org_id)}).all()]
+
+
+def set_ifa_shortlist(conn, org_id: int, player_id: int, on: bool) -> Dict[str, Any]:
+    """Put a prospect on a club's shortlist, or take him off. Putting on one
+    who is already there, or taking off one who is not, changes nothing."""
+    if not (MLB_ORG_MIN <= int(org_id) <= MLB_ORG_MAX):
+        raise ValueError("Only MLB organizations (1-30) keep an IFA shortlist")
+    if not shortlist_installed(conn):
+        raise ValueError("Shortlists are not installed on this league yet")
+    if on:
+        in_pool = conn.execute(text("""
+            SELECT 1 FROM contracts c
+            JOIN contractDetails cd ON cd.contractID = c.id AND cd.year = c.current_year
+            JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id AND cts.isHolder = 1
+            WHERE c.playerID = :pid AND c.isFinished = 0 AND cts.orgID = :intam
+            LIMIT 1
+        """), {"pid": int(player_id), "intam": INTAM_ORG_ID}).first()
+        if not in_pool:
+            raise ValueError("Player not found in INTAM pool")
+        conn.execute(text(
+            "INSERT IGNORE INTO ifa_shortlist (org_id, player_id) VALUES (:org, :pid)"
+        ), {"org": int(org_id), "pid": int(player_id)})
+    else:
+        conn.execute(text(
+            "DELETE FROM ifa_shortlist WHERE org_id = :org AND player_id = :pid"
+        ), {"org": int(org_id), "pid": int(player_id)})
+    return {"org_id": int(org_id), "player_id": int(player_id), "shortlisted": bool(on)}
+
+
+def prospect_query(
+    *, has_shortlist: bool, ptype: str = None, stars: int = None, area: str = None,
+    search: str = None, min_age: int = None, max_age: int = None, status: str = None,
+    sort: str = "stars", direction: str = None,
+) -> Dict[str, Any]:
+    """The WHERE and ORDER BY of the prospects list, with its bind values.
+    Pure, so the filter rules can be tested without a database. The caller
+    supplies :intam, :floor_age, :ly and :org."""
+    if status not in (None, "") and status not in PROSPECT_STATUSES:
+        raise ValueError(f"status must be one of {', '.join(PROSPECT_STATUSES)}")
+    if sort not in _PROSPECT_SORTS:
+        raise ValueError(f"sort must be one of {', '.join(_PROSPECT_SORTS)}")
+    if direction not in (None, "", "asc", "desc"):
+        raise ValueError("direction must be 'asc' or 'desc'")
+    if ptype not in (None, "", "Pitcher", "Position"):
+        raise ValueError("ptype must be 'Pitcher' or 'Position'")
+
+    where = [
+        "cts.orgID = :intam", "p.age >= :floor_age",
+        """p.id NOT IN (SELECT ia.player_id FROM ifa_auction ia
+                        WHERE ia.league_year_id = :ly AND ia.phase IN ('completed', 'expired'))""",
+    ]
+    params: Dict[str, Any] = {}
+    if ptype:
+        where.append("p.ptype = :ptype")
+        params["ptype"] = ptype
+    if stars:
+        where.append("COALESCE(p.recruit_stars, 1) = :stars")
+        params["stars"] = int(stars)
+    if area:
+        where.append("p.area = :area")
+        params["area"] = area
+    if search and search.strip():
+        where.append("CONCAT(p.firstName, ' ', p.lastName) LIKE :search")
+        params["search"] = f"%{search.strip()}%"
+    if min_age is not None:
+        where.append("p.age >= :min_age")
+        params["min_age"] = int(min_age)
+    if max_age is not None:
+        where.append("p.age <= :max_age")
+        params["max_age"] = int(max_age)
+
+    in_auction = f"""p.id IN (SELECT ia2.player_id FROM ifa_auction ia2
+                              WHERE ia2.league_year_id = :ly AND ia2.phase IN {_LIVE_PHASES})"""
+    if status == "auction":
+        where.append(in_auction)
+    elif status == "available":
+        where.append("NOT " + in_auction)
+    elif status == "shortlist":
+        # No shortlist table yet: nobody is on one.
+        where.append("p.id IN (SELECT sl.player_id FROM ifa_shortlist sl WHERE sl.org_id = :org)"
+                     if has_shortlist else "1 = 0")
+
+    # Stars read best-first, everything else low-to-high, unless asked.
+    descending = (direction == "desc") if direction else (sort == "stars")
+    order = f"{_PROSPECT_SORTS[sort]} {'DESC' if descending else 'ASC'}, p.lastName ASC, p.id ASC"
+    return {"where": " AND ".join(where), "order": order, "params": params}
+
+
+def get_ifa_prospects(
+    conn, league_year_id: int, viewing_org_id: int, *,
+    page: int = 1, per_page: int = 50, **filters,
+) -> Dict[str, Any]:
+    """
+    One page of the players a club can sign this window: INTAM players old
+    enough, less those already signed or expired this year. Ratings and
+    potentials pass through fog of war for the viewing club. Each player
+    carries his star rating and slot value, his live auction if he has one
+    (with the viewer's own offer), and whether the viewer shortlisted him.
+
+    Filters are those of ``prospect_query``.
+    """
+    config = get_ifa_config(conn)
+    floor_age = _cfg_int(config, "min_age", 16)
+    page = max(1, int(page or 1))
+    per_page = max(1, min(int(per_page or 50), PROSPECTS_MAX_PER_PAGE))
+    has_shortlist = shortlist_installed(conn)
+    q = prospect_query(has_shortlist=has_shortlist, **filters)
+
+    base = """
+        FROM simbbPlayers p
+        JOIN contracts c ON c.playerID = p.id AND c.isFinished = 0
+        JOIN contractDetails cd ON cd.contractID = c.id AND cd.year = c.current_year
+        JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id AND cts.isHolder = 1
+    """
+    params = {"intam": INTAM_ORG_ID, "floor_age": floor_age, "ly": int(league_year_id),
+              "org": int(viewing_org_id), **q["params"]}
+    total = int(conn.execute(text(
+        f"SELECT COUNT(*) {base} WHERE {q['where']}"), params).scalar() or 0)
+    rows = conn.execute(text(f"""
+        SELECT p.* {base} WHERE {q['where']}
+        ORDER BY {q['order']} LIMIT :limit OFFSET :offset
+    """), {**params, "limit": per_page, "offset": (page - 1) * per_page}).all()
+
+    from services.player_display import load_display_context, build_player_display
+    display_ctx = load_display_context(conn)
+    players = []
+    for r in rows:
+        m = dict(r._mapping)
+        m["current_level"] = 2  # IFA prospects — use amateur level scale
+        star = int(m["recruit_stars"]) if m["recruit_stars"] else 1
+        pd = build_player_display(m, display_ctx)
+        pd["player_id"] = int(m["id"])
+        pd["star_rating"] = star
+        pd["slot_value"] = float(_slot_value_for_star(config, star))
+        players.append(pd)
+    players = _enrich_ifa_players(conn, players, viewing_org_id, display_ctx)
+
+    ids = [p["player_id"] for p in players]
+    auctions: Dict[int, Dict[str, Any]] = {}
+    shortlisted = set()
+    if ids:
+        id_list = ", ".join(str(int(i)) for i in ids)
+        for r in conn.execute(text(f"""
+            SELECT ia.id, ia.player_id, ia.phase, ia.phase_started_week, ia.entered_week,
+                   (SELECT COUNT(*) FROM ifa_auction_offers o
+                     WHERE o.auction_id = ia.id AND o.status = 'active') AS active_offers,
+                   mine.bonus AS my_bonus, mine.status AS my_status
+            FROM ifa_auction ia
+            LEFT JOIN ifa_auction_offers mine
+                   ON mine.auction_id = ia.id AND mine.org_id = :org
+            WHERE ia.league_year_id = :ly AND ia.phase IN {_LIVE_PHASES}
+              AND ia.player_id IN ({id_list})
+        """), {"org": int(viewing_org_id), "ly": int(league_year_id)}).mappings().all():
+            auctions[int(r["player_id"])] = {
+                "auction_id": int(r["id"]),
+                "phase": r["phase"],
+                "phase_started_week": int(r["phase_started_week"]),
+                "entered_week": int(r["entered_week"]),
+                "active_offers": int(r["active_offers"] or 0),
+                "my_offer": ({"bonus": float(r["my_bonus"]), "status": r["my_status"]}
+                             if r["my_status"] else None),
+            }
+        if has_shortlist:
+            shortlisted = {int(r[0]) for r in conn.execute(text(f"""
+                SELECT player_id FROM ifa_shortlist
+                WHERE org_id = :org AND player_id IN ({id_list})
+            """), {"org": int(viewing_org_id)}).all()}
+    for p in players:
+        p["auction"] = auctions.get(p["player_id"])
+        p["shortlisted"] = p["player_id"] in shortlisted
+
+    areas = [r[0] for r in conn.execute(text(f"""
+        SELECT DISTINCT p.area {base}
+        WHERE cts.orgID = :intam AND p.age >= :floor_age AND p.area IS NOT NULL
+        ORDER BY p.area
+    """), {"intam": INTAM_ORG_ID, "floor_age": floor_age}).all()]
+
+    return {
+        "players": players, "total": total, "page": page, "per_page": per_page,
+        "pages": (total + per_page - 1) // per_page,
+        "areas": areas, "shortlist_installed": has_shortlist,
+    }
+
+
+# ---------------------------------------------------------------------------
 # IFA attribute enrichment (shared by eligible + board)
 # ---------------------------------------------------------------------------
 
@@ -540,7 +761,10 @@ def _enrich_ifa_players(
                 display_ctx["position_weights"],
             )
         except Exception as e:
-            log.warning("IFA pool visibility failed, serving unfuzzed: %s", e)
+            # Never fall back to the true ratings: that would hand every
+            # club what scouting is meant to earn.
+            log.exception("IFA pool visibility failed: %s", e)
+            raise RuntimeError("fog of war could not be applied to IFA players") from e
 
     # Batch-load listed positions
     lp_map = {}
