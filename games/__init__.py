@@ -2289,6 +2289,25 @@ def get_game_boxscore(game_id: int):
         return jsonify(error="database_error", message=str(e)), 500
 
 
+@games_bp.get("/games/<int:game_id>/context")
+def get_game_context_route(game_id: int):
+    """
+    Where a played game sits in its season: each club's record and place in
+    its division as of that game, the series, the season series between the
+    two clubs, and each club's games before and after it. Public.
+    (services/game_context.py)
+    """
+    from services.game_context import get_game_context
+    try:
+        with get_engine().connect() as conn:
+            context = get_game_context(conn, game_id)
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+    if context is None:
+        return jsonify(error="not_found", message=f"Game {game_id} has no result"), 404
+    return jsonify(context), 200
+
+
 @games_bp.get("/games/<int:game_id>/play-by-play")
 def get_game_play_by_play(game_id: int):
     """

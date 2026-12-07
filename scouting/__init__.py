@@ -1142,6 +1142,138 @@ def api_mlb_pool():
 
 
 # -------------------------------------------------------------------
+# Pro scouting board, watchlist and league context
+# (services/scouting_board.py, docs/scouting_board_frontend_guide.md)
+# -------------------------------------------------------------------
+
+@scouting_bp.get("/scouting/pro-board")
+def api_pro_board():
+    """
+    One page of every pro player (levels 4-9) as the viewing club's scouts
+    see him, sorted by what that club is shown.
+
+    Required: viewing_org_id. Optional: page, per_page (max 100), level,
+    org_id, ptype, position, min_age, max_age, search,
+    status (watchlist | scouted | unscouted),
+    sort (name, age, level, club, ovr, salary, years, any shown rating such
+    as contact_display or sp_rating, any potential such as power_pot, or a
+    season stat as bat:avg / pit:era), direction (asc | desc),
+    stats_league_year_id (the season the stat lines are from).
+    """
+    viewing_org_id = request.args.get("viewing_org_id", type=int)
+    if not viewing_org_id:
+        return jsonify(error="missing_param",
+                       message="viewing_org_id query param is required"), 400
+    from services.scouting_board import get_pro_board
+    try:
+        with get_engine().connect() as conn:
+            return jsonify(get_pro_board(
+                conn, viewing_org_id,
+                page=request.args.get("page", default=1, type=int),
+                per_page=request.args.get("per_page", default=50, type=int),
+                level=request.args.get("level", type=int),
+                org_id=request.args.get("org_id", type=int),
+                ptype=request.args.get("ptype"),
+                position=request.args.get("position"),
+                min_age=request.args.get("min_age", type=int),
+                max_age=request.args.get("max_age", type=int),
+                search=request.args.get("search"),
+                status=request.args.get("status"),
+                sort=request.args.get("sort", default="ovr"),
+                direction=request.args.get("direction"),
+                stats_league_year_id=request.args.get("stats_league_year_id", type=int),
+            )), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError as e:
+        log.exception("pro-board db error")
+        return jsonify(error="db_error", message=str(e)), 500
+
+
+@scouting_bp.get("/scouting/pro-board/players")
+def api_pro_board_players():
+    """Up to eight named pro players as the board shows them, for comparing.
+    Required: viewing_org_id, ids (comma-separated)."""
+    viewing_org_id = request.args.get("viewing_org_id", type=int)
+    if not viewing_org_id:
+        return jsonify(error="missing_param",
+                       message="viewing_org_id query param is required"), 400
+    try:
+        ids = [int(part) for part in (request.args.get("ids") or "").split(",") if part.strip()]
+    except ValueError:
+        return jsonify(error="validation", message="ids must be numbers"), 400
+    from services.scouting_board import get_board_players
+    try:
+        with get_engine().connect() as conn:
+            return jsonify(players=get_board_players(
+                conn, viewing_org_id, ids,
+                stats_league_year_id=request.args.get("stats_league_year_id", type=int),
+            )), 200
+    except SQLAlchemyError as e:
+        log.exception("pro-board players db error")
+        return jsonify(error="db_error", message=str(e)), 500
+
+
+@scouting_bp.get("/scouting/league-context")
+def api_league_context():
+    """What a typical player at each position of a pro level looks like,
+    from the viewing club's own view. Required: viewing_org_id, level."""
+    viewing_org_id = request.args.get("viewing_org_id", type=int)
+    level = request.args.get("level", type=int)
+    if not viewing_org_id or not level:
+        return jsonify(error="missing_param",
+                       message="viewing_org_id and level are required"), 400
+    from services.scouting_board import get_league_context
+    try:
+        with get_engine().connect() as conn:
+            return jsonify(get_league_context(
+                conn, viewing_org_id, level,
+                stats_league_year_id=request.args.get("stats_league_year_id", type=int),
+            )), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError as e:
+        log.exception("league-context db error")
+        return jsonify(error="db_error", message=str(e)), 500
+
+
+@scouting_bp.get("/scouting/watchlist/<int:org_id>")
+def api_watchlist(org_id):
+    """The player ids a club is watching."""
+    from services.scouting_board import get_watchlist_ids, watchlist_installed
+    try:
+        with get_engine().connect() as conn:
+            return jsonify(org_id=org_id, installed=watchlist_installed(conn),
+                           player_ids=get_watchlist_ids(conn, org_id)), 200
+    except SQLAlchemyError as e:
+        log.exception("watchlist db error")
+        return jsonify(error="db_error", message=str(e)), 500
+
+
+@scouting_bp.post("/scouting/watchlist")
+def api_set_watchlist():
+    """Body: {org_id, player_id, on}. A club action, checked by the club
+    token like an offer. `on` false takes the player off; default true."""
+    data = request.get_json(silent=True) or {}
+    if data.get("org_id") is None or data.get("player_id") is None:
+        return jsonify(error="missing_fields", fields=["org_id", "player_id"]), 400
+    from services.org_auth import check_org_request
+    denied = check_org_request(data.get("org_id"))
+    if denied:
+        return denied
+    from services.scouting_board import set_watchlist
+    try:
+        with get_engine().begin() as conn:
+            return jsonify(set_watchlist(conn, int(data["org_id"]), int(data["player_id"]),
+                                         bool(data.get("on", True)))), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError as e:
+        log.exception("watchlist db error")
+        return jsonify(error="db_error", message=str(e)), 500
+
+
+# -------------------------------------------------------------------
 # Endpoint 3: Scouting Budget
 # -------------------------------------------------------------------
 
