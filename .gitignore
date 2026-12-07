@@ -1,1 +1,6 @@
 .env
+viewer/node_modules/
+viewer/dist/
+viewer/reference/frames/
+viewer/reference/assets/
+viewer/reference/browser/

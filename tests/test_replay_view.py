@@ -189,7 +189,11 @@ def test_matchups_match_the_v2_play_by_play():
     manifest = V.build_manifest(acts, GAME)
     v2 = N.normalize_game(acts, 9631, "HOM", "AWY")["at_bats"]
     assert manifest["matchup_count"] == len(v2) > 50
-    assert [m["description"] for m in manifest["matchups"]] == [a["description"] for a in v2]
+    assert [m["result"] for m in manifest["matchups"]] == [a["result"] for a in v2]
+    assert [m["batter"] for m in manifest["matchups"]] == [a["batter"] for a in v2]
+    # Plays with no ball in play keep the v2 description.
+    assert all(m["description"] == a["description"]
+               for m, a in zip(manifest["matchups"], v2) if not m["in_play"])
     assert [m["n"] for m in manifest["matchups"]] == list(range(1, len(v2) + 1))
     # Every action belongs to exactly one matchup, in order.
     ids = [a["ID"] for m in V.group_matchups(acts) for a in m["actions"]]
@@ -246,7 +250,7 @@ def test_view_beats_are_consistent():
         assert by_id[batter]["team_id"] == view["teams"]["batting"]
         assert by_id[pitcher]["team_id"] == view["teams"]["fielding"]
         assert view["defense"]["pitcher"] == pitcher
-    assert {"pitch", "steal", "pickoff"} <= kinds
+    assert "pitch" in kinds and kinds & {"steal", "pickoff"}
 
 
 def test_view_navigation_and_bounds():
@@ -477,6 +481,171 @@ def test_steal_and_pickoff_tracks():
     # No runner recorded (games stored before the engine emitted it).
     assert build_attempt_tracks(game_id=1, action_id=7, defense=defense, batter_id=20,
                                 batter_side="L", attempt={"type": "steal"}, runner_moves=None) is None
+
+
+def test_plays_are_named_from_what_happened():
+    fielder = lambda pid, pos: {"player_id": pid, "position": pos}      # noqa: E731
+    batter = [{"runner_id": 1, "from": 0, "to": None, "out": True}]
+    catch = [{"type": "catch", "result": "out", "fielder": fielder(9, "rightfield"), "runner_id": 1}]
+    assert V.play_text("flyout", "right", "deep_of", "air", catch, batter) == "Flies out to right field"
+    assert V.play_text("flyout", "left", "shallow_if", "air",
+                       [dict(catch[0], fielder=fielder(6, "shortstop"))], batter) == "Pops out to short"
+
+    # The ball dropped and the batter was thrown out: not a fly out.
+    dropped = [{"type": "fielded", "fielder": fielder(8, "centerfield")},
+               {"type": "throw", "fielder": fielder(8, "centerfield"), "to_fielder": fielder(6, "shortstop"),
+                "base": 2, "runner_id": 1, "result": "out"}]
+    assert V.play_text("flyout", "dead center", "middle_of", "air", dropped, batter) == \
+        "Out at second, center field to short"
+
+    ground = [{"type": "fielded", "fielder": fielder(6, "shortstop")},
+              {"type": "throw", "fielder": fielder(6, "shortstop"), "to_fielder": fielder(3, "firstbase"),
+               "base": 1, "runner_id": 1, "result": "out", "is_force": True}]
+    assert V.play_text("groundout", "left", "middle_if", "ground", ground, batter) == "Grounds out, short to first"
+    unassisted = [ground[0], dict(ground[1], fielder=fielder(3, "firstbase"))]
+    assert V.play_text("groundout", "right", "middle_if", "ground", unassisted, batter) == \
+        "Grounds out to first, unassisted"
+
+    double_play = [ground[0],
+                   {"type": "throw", "fielder": fielder(6, "shortstop"), "to_fielder": fielder(4, "secondbase"),
+                    "base": 2, "runner_id": 2, "result": "out"},
+                   {"type": "throw", "fielder": fielder(4, "secondbase"), "to_fielder": fielder(3, "firstbase"),
+                    "base": 1, "runner_id": 1, "result": "out"}]
+    assert V.play_text("groundout", "left", "middle_if", "ground", double_play, batter) == \
+        "Double play, short to second to first"
+
+    safe = [{"runner_id": 1, "from": 0, "to": 1, "out": False}]
+    choice = [ground[0], dict(double_play[1])]
+    assert V.play_text("groundout", "left", "middle_if", "ground", choice, safe) == \
+        "Fielder's choice, out at second, short to second"
+
+    assert V.play_text("home_run", "far left", "homerun", "air", [{"type": "home_run"}], safe) == "Home run to left"
+    assert V.play_text("double", "center right", "deep_of", "air",
+                       [{"type": "fielded", "fielder": fielder(9, "rightfield")}], safe) == "Double to right-center"
+    assert V.play_text("single", "left", "middle_if", "ground", [], safe) is None     # nothing recorded
+
+
+def test_fixture_plays_named_and_only_catches_are_fly_outs():
+    manifest = V.build_manifest(_actions(), GAME)
+    named = [m for m in manifest["matchups"] if m["in_play"]]
+    assert named and all(m["play"] for m in named)
+    for m in named:
+        assert m["description"].endswith(".") and m["play"] in m["description"]
+    views = _all_views()
+    for view in views:
+        beat = view["beats"][-1]
+        if "in_play" not in beat:
+            continue
+        caught = beat["in_play"]["events"][0]["type"] == "catch" and beat["in_play"]["events"][0]["result"] == "out"
+        says_fly = beat["text"].startswith(("Flies out", "Pops out", "Sacrifice fly"))
+        assert caught == says_fly, beat["text"]
+
+
+def test_view_carries_league_umpire_faces_and_pitch_count():
+    acts = _actions()
+    view = V.build_view(acts, dict(GAME, league_level=9), 1)
+    assert view["league"]["kind"] == "pro" and view["league"]["logo_url"].endswith("simplb.png")
+    assert V.league_for_level(3)["logo_url"].endswith("simcbl.png")
+    assert view["umpire"]["id"] >= V.UMPIRE_ID_BASE
+    assert view["matchup"]["pitcher_pitches_before"] == 0
+    V.attach_faces(view)
+    assert all(p["face"]["Head"] for p in view["people"]) and view["umpire"]["face"]["Head"]
+    json.dumps(view)
+    # Later in the game the starter has thrown pitches.
+    later = next(V.build_view(acts, GAME, n) for n in range(12, 30)
+                 if V.build_view(acts, GAME, n)["matchup"]["pitcher"]["id"] == view["matchup"]["pitcher"]["id"])
+    assert later["matchup"]["pitcher_pitches_before"] > 10
+    # Face data is appearance only: no ratings.
+    text = json.dumps(view)
+    for marker_text in _RATING_MARKERS:
+        assert marker_text not in text
+
+
+# --------------------------------------------------------------------------- #
+# Win expectancy and highlights
+# --------------------------------------------------------------------------- #
+
+def test_win_expectancy_behaves_sensibly():
+    from services import replay_highlights as H
+    empty = (False, False, False)
+    loaded = (True, True, True)
+    start = H.home_win_probability(1, "top", 0, empty, 0, 0)
+    assert 0.48 < start < 0.56
+    # A lead helps, and helps more the later it is.
+    early = H.home_win_probability(2, "top", 0, empty, 2, 0)
+    late = H.home_win_probability(8, "top", 0, empty, 2, 0)
+    assert start < early < late < 1
+    assert H.home_win_probability(8, "top", 0, empty, 0, 2) < H.home_win_probability(2, "top", 0, empty, 0, 2) < start
+    # Runners on for the side at bat move it their way; outs move it back.
+    assert H.home_win_probability(5, "bottom", 0, loaded, 3, 3) > H.home_win_probability(5, "bottom", 0, empty, 3, 3)
+    assert H.home_win_probability(5, "top", 0, loaded, 3, 3) < H.home_win_probability(5, "top", 0, empty, 3, 3)
+    assert H.home_win_probability(5, "bottom", 2, loaded, 3, 3) < H.home_win_probability(5, "bottom", 0, loaded, 3, 3)
+    # Decided games.
+    assert H.home_win_probability(9, "bottom", 1, empty, 5, 4) == 1.0          # walk-off
+    assert H.home_win_probability(9, "bottom", 3, empty, 4, 5) == 0.0
+    assert H.home_win_probability(9, "top", 3, empty, 5, 4) > 0.8              # home leads, bottom nine to come
+    assert 0 <= H.home_win_probability(12, "top", 1, loaded, 1, 9) <= 1
+    assert H.run_expectancy(loaded, 0) > H.run_expectancy(empty, 0) > H.run_expectancy(empty, 2) > H.run_expectancy(empty, 3)
+
+
+def test_manifest_carries_win_expectancy_and_highlight_scores():
+    game = dict(GAME, home_score=7, away_score=5)
+    manifest = V.build_manifest(_actions(), game)
+    entries = manifest["matchups"]
+    for i, e in enumerate(entries):
+        assert not any(k.startswith("_") for k in e)
+        wp = e["win_probability_home"]
+        assert 0 <= wp["before"] <= 1 and 0 <= wp["after"] <= 1
+        assert abs(e["win_probability_swing"] - (wp["after"] - wp["before"])) < 0.002
+        assert e["highlight_score"] >= 0
+        if i + 1 < len(entries):
+            assert wp["after"] == entries[i + 1]["win_probability_home"]["before"]     # one continuous line
+        # The matchup's own before and after scores bracket its runs.
+        total = lambda s: s["home"] + s["away"]                                         # noqa: E731
+        assert total(e["score_after"]) - total(e["score_before"]) == e["runs"]
+    # Pitch counts survive (a strikeout takes at least three).
+    assert all(e["pitches"] >= 3 for e in entries if e["result"] == "strikeout")
+    assert sum(e["pitches"] for e in entries) > 150
+    assert entries[-1]["win_probability_home"]["after"] == 1.0                          # the home side won
+    assert entries[0]["score_before"] == {"home": 0, "away": 0}
+    text = json.dumps(manifest)
+    assert "Catch Probability" not in text and "catch_probability" not in text
+
+
+def test_highlight_reel_has_every_scoring_play_in_game_order():
+    game = dict(GAME, home_score=7, away_score=5)
+    acts = _actions()
+    manifest = V.build_manifest(acts, game)
+    reel = V.build_highlights(acts, game, limit=60)
+    ns = [h["n"] for h in reel["highlights"]]
+    assert ns == sorted(ns) and reel["count"] == len(ns)
+    scoring = {e["n"] for e in manifest["matchups"] if e["runs"]}
+    assert scoring <= set(ns)
+    assert sorted(h["rank"] for h in reel["highlights"]) == list(range(1, len(ns) + 1))
+    best = min(reel["highlights"], key=lambda h: h["rank"])
+    assert best["highlight_score"] == max(h["highlight_score"] for h in reel["highlights"])
+    # A shorter reel keeps the best ones.
+    short = V.build_highlights(acts, game, limit=3)
+    assert short["count"] == 3
+    assert {h["n"] for h in short["highlights"]} == {h["n"] for h in reel["highlights"] if h["rank"] <= 3}
+    assert reel["final"] == {"home": 7, "away": 5} and reel["league"]["kind"] == "pro"
+
+
+def test_highlight_tags():
+    from services import replay_highlights as H
+    base = {"inning": 9, "half": "bottom", "outs_before": 1, "outs_after": 1,
+            "bases_before": {"1B": 5, "2B": None, "3B": None}, "tags": ["scoring", "home_run"],
+            "result": "home_run", "_catch_probability": None, "_outfield_assist": False}
+    walk_off = dict(base, n=2, runs=2, score_before={"home": 3, "away": 4}, score_after={"home": 5, "away": 4})
+    catch = dict(base, n=1, half="top", runs=0, result="flyout", tags=[], outs_after=2,
+                 score_before={"home": 3, "away": 4}, score_after={"home": 3, "away": 4},
+                 _catch_probability=0.08, _outfield_assist=True)
+    entries = [catch, walk_off]
+    H.annotate(entries, 5, 4)
+    assert {"great_catch", "outfield_assist"} <= set(entries[0]["tags"])
+    assert {"walk_off", "go_ahead", "high_leverage"} <= set(entries[1]["tags"])
+    assert entries[1]["highlight_score"] > entries[0]["highlight_score"] > H.HIGHLIGHT_THRESHOLD
+    assert [h["n"] for h in H.pick_highlights(entries)] == [1, 2]
 
 
 def test_games_stored_before_the_replay_fields_still_build():

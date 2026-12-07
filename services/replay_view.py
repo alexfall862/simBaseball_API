@@ -29,12 +29,19 @@ from services.pbp_codec import load_pbp
 import logging
 
 from services.replay_display import DISPLAY_VERSION, batted_ball_display
+from services.replay_highlights import (
+    DEFAULT_REEL_LENGTH, annotate as annotate_highlights, pick_highlights,
+)
 from services.replay_field import FIELD, build_attempt_tracks, build_in_play_tracks
 from services.replay_plate import ZONE, batter_side, build_pitch
 
 logger = logging.getLogger("app")
 
-REPLAY_VIEW_VERSION = 1
+REPLAY_VIEW_VERSION = 2
+
+# Umpires are not players. Their ids sit far above any player id and only
+# seed a face.
+UMPIRE_ID_BASE = 900_000_000
 
 PLAYBACK = {"width": 960, "height": 540, "fps": 30,
             "between_pitches_ms": 900, "result_hold_ms": 1400}
@@ -49,16 +56,29 @@ _FIELD_POSITIONS = (
 _TIMING_KEYS = ("ball_travel", "reaction_time", "reach_time_modified",
                 "retrieval_time", "field_time")
 
-# Play_Events keys that may be shown. Everything the engine records there is
-# ids, positions, bases, times and results; this list keeps it that way.
-_EVENT_KEYS = ("seq", "type", "t", "fielder", "to_fielder", "thrower", "receiver",
-               "base", "from_base", "runner_id", "throw_time", "catch_time",
-               "runner_time", "is_force", "result", "error_kind", "close")
-
 _CALL_TEXT = {
     "ball": "Ball", "called_strike": "Called strike", "swinging_strike": "Swinging strike",
     "foul": "Foul", "hit_by_pitch": "Hit by pitch", "in_play": "In play",
 }
+
+
+LEAGUE_LOGOS = {
+    "college": "https://calebrose.io/simfba-logo-cdn/icons/simcbl.png",
+    "pro": "https://calebrose.io/simfba-logo-cdn/icons/simplb.png",
+}
+
+
+def league_for_level(level: Any) -> Dict[str, Any]:
+    """The league a level belongs to, for its logo: college up to level 3, pro above."""
+    try:
+        kind = "college" if int(level) <= 3 else "pro"
+    except (TypeError, ValueError):
+        kind = "pro"
+    return {"kind": kind, "level": level, "logo_url": LEAGUE_LOGOS[kind]}
+
+
+# Play naming lives with the play-by-play normalizer, which the v2 feed shares.
+play_text = N.play_text
 
 
 class ReplayNotAvailable(LookupError):
@@ -131,11 +151,11 @@ def group_matchups(raw_actions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     def flush() -> None:
         if cur_raw:
-            matchups.append({
-                "n": len(matchups) + 1,
-                "actions": list(cur_raw),
-                "summary": N._finalize_at_bat(list(cur_norm)),
-            })
+            summary = N._finalize_at_bat(list(cur_norm))
+            matchup = {"n": len(matchups) + 1, "actions": list(cur_raw), "summary": summary}
+            if summary.get("play"):
+                matchup["play"] = summary["play"]
+            matchups.append(matchup)
             cur_raw.clear()
             cur_norm.clear()
 
@@ -181,7 +201,34 @@ def _manifest_entry(matchup: Dict[str, Any]) -> Dict[str, Any]:
     if any((a.get("Error_Count") or 0) > 0 for a in actions):
         tags.append("error")
 
+    first, last = actions[0], actions[-1]
+    score_after = summary.get("score_after") or {}
+    # The score when the matchup began: the first action's score less its own runs.
+    first_runs = int(first.get("Runners_Scored") or 0) + sum(
+        1 for d in (first.get("WP_Descriptions") or []) if "scores" in str(d))
+    side = "away" if summary.get("half") == "top" else "home"
+    score_before = {"home": first.get("Home Score") or 0, "away": first.get("Away Score") or 0}
+    score_before[side] = max(score_before[side] - first_runs, 0)
+    if any(k in first for k in ("Pre_R1", "Pre_R2", "Pre_R3")):
+        bases_before = _bases(first, ("Pre_R1", "Pre_R2", "Pre_R3"))
+    else:
+        bases_before = {"1B": None, "2B": None, "3B": None}
+
+    # For the highlight ranking only (removed again by replay_highlights.annotate).
+    play_events = _clean_events(last.get("Play_Events")) or []
+    caught = bool(play_events and play_events[0].get("type") == "catch"
+                  and play_events[0].get("result") == "out")
+    catch_probability = last.get("Catch Probability") if caught else None
+    outfield_assist = any(
+        e.get("type") == "throw" and e.get("result") == "out"
+        and ((e.get("fielder") or {}).get("position") or "").endswith("field")
+        for e in play_events)
+
     return {
+        "_catch_probability": catch_probability if isinstance(catch_probability, (int, float)) else None,
+        "_outfield_assist": outfield_assist,
+        "bases_before": bases_before,
+        "score_before": score_before,
         "n": matchup["n"],
         "first_action_id": actions[0].get("ID"),
         "last_action_id": actions[-1].get("ID"),
@@ -190,7 +237,8 @@ def _manifest_entry(matchup: Dict[str, Any]) -> Dict[str, Any]:
         "batter": summary.get("batter"),
         "pitcher": summary.get("pitcher"),
         "result": result,
-        "description": summary.get("description"),
+        "play": matchup.get("play"),
+        "description": matchup.get("description") or summary.get("description"),
         "outs_before": summary.get("outs_before"),
         "outs_after": summary.get("outs_after"),
         "score_after": summary.get("score_after"),
@@ -201,15 +249,41 @@ def _manifest_entry(matchup: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def build_manifest(raw_actions: List[Dict[str, Any]], game: Dict[str, Any]) -> Dict[str, Any]:
-    matchups = group_matchups(raw_actions)
+def manifest_entries(matchups: List[Dict[str, Any]], game: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every matchup's manifest entry, with win expectancy and highlight score."""
+    entries = [_manifest_entry(m) for m in matchups]
+    annotate_highlights(entries, game.get("home_score"), game.get("away_score"))
+    return entries
+
+
+def build_highlights(raw_actions: List[Dict[str, Any]], game: Dict[str, Any],
+                     limit: Optional[int] = None) -> Dict[str, Any]:
+    """The highlight reel for a game: its best matchups, in game order."""
+    entries = manifest_entries(group_matchups(raw_actions), game)
+    picked = pick_highlights(entries, limit or DEFAULT_REEL_LENGTH)
     return {
         "view_version": REPLAY_VIEW_VERSION,
         "game_id": game.get("game_id"),
         "teams": {"home": game.get("home"), "away": game.get("away")},
+        "league": league_for_level(game.get("league_level")),
+        "final": {"home": game.get("home_score"), "away": game.get("away_score")},
+        "matchup_count": len(entries),
+        "count": len(picked),
+        "highlights": picked,
+    }
+
+
+def build_manifest(raw_actions: List[Dict[str, Any]], game: Dict[str, Any]) -> Dict[str, Any]:
+    matchups = group_matchups(raw_actions)
+    entries = manifest_entries(matchups, game)
+    return {
+        "view_version": REPLAY_VIEW_VERSION,
+        "game_id": game.get("game_id"),
+        "teams": {"home": game.get("home"), "away": game.get("away")},
+        "league": league_for_level(game.get("league_level")),
         "final": {"home": game.get("home_score"), "away": game.get("away_score")},
         "matchup_count": len(matchups),
-        "matchups": [_manifest_entry(m) for m in matchups],
+        "matchups": entries,
     }
 
 
@@ -217,10 +291,7 @@ def build_manifest(raw_actions: List[Dict[str, Any]], game: Dict[str, Any]) -> D
 # Beats
 # --------------------------------------------------------------------------- #
 
-def _clean_events(events: Any) -> Optional[List[Dict[str, Any]]]:
-    if not isinstance(events, list):
-        return None
-    return [{k: e[k] for k in _EVENT_KEYS if k in e} for e in events if isinstance(e, dict)]
+_clean_events = N.clean_play_events
 
 
 def _clean_timing(timing: Any) -> Optional[Dict[str, Any]]:
@@ -244,13 +315,26 @@ def _beat_common(raw: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
     bases_after = _bases(raw, ("On First", "On Second", "On Third"))
     state["bases"] = bases_after
 
+    score_after = {"home": raw.get("Home Score") or 0, "away": raw.get("Away Score") or 0}
+    score_before = state.get("score")
+    if score_before is None:
+        # First beat of the matchup: take this action's runs back off the
+        # batting side.
+        runs = int(raw.get("Runners_Scored") or 0) + sum(
+            1 for d in (raw.get("WP_Descriptions") or []) if "scores" in str(d))
+        side = "away" if _half(raw) == "top" else "home"
+        score_before = dict(score_after)
+        score_before[side] = max(score_before[side] - runs, 0)
+    state["score"] = score_after
+
     return {
         "action_id": raw.get("ID"),
+        "score_before": score_before,
         "outs_before": int(outs_before),
         "outs_after": outs_after,
         "bases_before": bases_before,
         "bases_after": bases_after,
-        "score_after": {"home": raw.get("Home Score"), "away": raw.get("Away Score")},
+        "score_after": score_after,
         "runs_scored_ids": list(raw.get("Runners_Scored_IDs") or []),
         "runner_moves": raw.get("Runner_Moves") if isinstance(raw.get("Runner_Moves"), list) else None,
     }
@@ -359,7 +443,10 @@ def _pitch_beat(raw: Dict[str, Any], outcomes: Dict[str, Any], state: Dict[str, 
             fielder_id=beat["in_play"]["fielder_id"],
             events=beat["in_play"]["events"], timing=beat["in_play"]["timing"],
             runner_moves=beat["runner_moves"])
-        beat["text"] = "In play: " + (result or "out").replace("_", " ")
+        named = play_text(result, beat["in_play"]["direction"], beat["in_play"]["depth"],
+                          trajectory, beat["in_play"]["events"], beat["runner_moves"])
+        beat["in_play"]["text"] = named
+        beat["text"] = named or ("In play: " + (result or "out").replace("_", " "))
     return beat
 
 
@@ -375,7 +462,7 @@ def _beats_for_action(raw: Dict[str, Any], state: Dict[str, Any], game_id: Any) 
             # Rare: the engine also threw a pitch in the same action. Show the
             # attempt, then the pitch, both ending in the action's state.
             state["last_common"] = {k: attempt[k] for k in (
-                "action_id", "outs_before", "outs_after", "bases_before", "bases_after",
+                "action_id", "score_before", "outs_before", "outs_after", "bases_before", "bases_after",
                 "score_after", "runs_scored_ids", "runner_moves")}
             beats.append(_pitch_beat(raw, outcomes, state, game_id, share_state=True))
         return beats
@@ -456,7 +543,15 @@ def build_view(raw_actions: List[Dict[str, Any]], game: Dict[str, Any], n: int,
 
     defense = _defense(matchup["actions"][0])
 
-    entry = _manifest_entry(matchup)
+    entry = manifest_entries(matchups, game)[n - 1]
+    # Pitches this pitcher had thrown in the game before this matchup.
+    pitcher_id = (summary.get("pitcher") or {}).get("id")
+    pitches_before = 0
+    for earlier in matchups[:n - 1]:
+        for raw in earlier["actions"]:
+            if _pid(raw.get("Pitcher")) == pitcher_id and N.parse_outcomes(raw.get("Outcomes")) is not None:
+                pitches_before += 1
+    entry["pitcher_pitches_before"] = pitches_before
     return {
         "view_version": REPLAY_VIEW_VERSION,
         "display_version": DISPLAY_VERSION,
@@ -467,6 +562,9 @@ def build_view(raw_actions: List[Dict[str, Any]], game: Dict[str, Any], n: int,
         "next": n + 1 if n < len(matchups) else None,
         "teams": {"home": home, "away": away,
                   "batting": batting.get("id"), "fielding": fielding.get("id")},
+        "league": league_for_level(game.get("league_level")),
+        # The plate umpire: one per game, an icon only (he has no record).
+        "umpire": {"id": UMPIRE_ID_BASE + int(game_id or 0) % 1000},
         "people": sorted(people.values(), key=lambda p: p["id"]),
         "defense": defense,
         "strike_zone": ZONE,
@@ -520,6 +618,8 @@ def load_game(conn, game_id: int) -> Dict[str, Any]:
 
     return {
         "game_id": int(row["game_id"]),
+        # The interface keys a team's jersey style on org * 100 + level.
+        "jersey_keys": {tid: int(t["orgID"]) * 100 + int(t["team_level"]) for tid, t in teams.items()},
         "home": _team(teams.get(int(row["home_team_id"]))),
         "away": _team(teams.get(int(row["away_team_id"]))),
         "home_score": row["home_score"],
@@ -532,17 +632,52 @@ def load_game(conn, game_id: int) -> Dict[str, Any]:
     }
 
 
+def attach_faces(view: Dict[str, Any], jersey_by_team: Optional[Dict[Any, str]] = None,
+                 face_config: Optional[Dict[str, Any]] = None) -> None:
+    """
+    Put facesjs face data on every person and the umpire, generated the way
+    the interface's faces are (services.face_generator), so a replay shows the
+    face the site shows. Pure: no database.
+    """
+    from services.face_generator import JERSEY_IDS, generate_face
+
+    jersey_by_team = jersey_by_team or {}
+    default = "baseball" if "baseball" in JERSEY_IDS else JERSEY_IDS[0]
+    for person in view.get("people") or []:
+        jersey = jersey_by_team.get(person.get("team_id")) or default
+        person["face"] = generate_face(int(person["id"]), face_config, jersey=jersey)
+    umpire = view.get("umpire")
+    if umpire:
+        umpire["face"] = generate_face(int(umpire["id"]), face_config, jersey=default)
+
+
 def manifest_for_game(conn, game_id: int) -> Dict[str, Any]:
     game = load_game(conn, game_id)
+    game.pop("jersey_keys", None)
     return build_manifest(game.pop("actions"), game)
+
+
+def highlights_for_game(conn, game_id: int, limit: Optional[int] = None) -> Dict[str, Any]:
+    game = load_game(conn, game_id)
+    game.pop("jersey_keys", None)
+    return build_highlights(game.pop("actions"), game, limit)
 
 
 def view_for_matchup(conn, game_id: int, n: int) -> Optional[Dict[str, Any]]:
     game = load_game(conn, game_id)
     actions = game.pop("actions")
+    jersey_keys = game.pop("jersey_keys", {})
     view = build_view(actions, game, n)
     if view is None:
         return None
+    try:
+        from services.face_generator import get_team_jersey, load_face_config
+        with conn.begin_nested():
+            face_config = load_face_config(conn)
+        attach_faces(view, {tid: get_team_jersey(key, face_config) for tid, key in jersey_keys.items()},
+                     face_config)
+    except Exception:
+        logger.exception("replay: faces failed for game %s", game_id)
     try:
         from services.jersey_numbers import get_jersey_numbers
         with conn.begin_nested():

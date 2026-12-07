@@ -1,6 +1,6 @@
 # Visual Game Replay: Plan
 
-Status: **Phases 0-3 built 2026-12-06, not yet deployed.** Phases 4-7 not started.
+Status: **Phases 0-5 built 2026-12-06, not yet deployed.** The renderer, whole-game playback and highlight reels run in a real browser. The interface handoff folder (end of phase 4) and phases 6-7 remain.
 See section 14 for what was built, how to deploy it, and what the work found.
 
 Goal: let users watch simulated baseball games, in the way the volleyball sim
@@ -541,6 +541,102 @@ caught fly meeting the fielder's glove at the catch, a home run clearing the
 fence. On the rehearsal database all 75 views of a game built, averaging 8 KB
 and 22 ms, with tracks on all 65 field beats.
 
+### Phase 4, in `viewer/` (in progress)
+
+A TypeScript package, `simbb-field-view`, that draws the view payload on a
+canvas. See `viewer/README.md` for use and commands, and
+`docs/replay_viewer_proposal.md` for the review that reshaped it.
+
+- **Battery scene** (`battery.ts`): pitcher against batter from a tilted
+  overhead. Pitcher, batter, catcher and umpire are facesjs icons of one size.
+  A pitch travels in its family's colour, trail style and shape (sideways
+  break drawn 1.4 times life size), at real speed. The bat swings from above:
+  the hands travel around the batter and the barrel turns further and later.
+  The strike zone, with the pitch arriving in it, and the pitch list sit in a
+  panel on the right.
+- **Field scene** (`field.ts`): overhead, camera framed per play, face icons,
+  and a ball in the air that rises off its shadow and shows its height.
+- **Score bug** (`bug.ts`): team logos, score, inning, bases, outs, count and
+  the pitcher's pitch count. The bottom bar carries the league logo.
+- **Pacing** (`timeline.ts`): pitches at real speed, field plays at 1.5 times
+  the engine's clock, short holds. A six-pitch strikeout is 9.4 s.
+- **Faces and logos** (`faces.ts`, `assets.ts`): the view carries face data;
+  the renderer draws it with facesjs and the interface's own mapping.
+- Bundle: 353 KB, one ES module (facesjs is most of it), with declarations.
+- Tests (9), and frames rendered server-side and checked by eye.
+  **`loadAssets` and `playMatchup` have not been run in a real browser yet.**
+
+API changes that came with it (view version 2):
+
+- `people[].face` and `umpire.face`: facesjs face data, generated as the
+  interface's faces are, with the team's jersey style.
+- `league`: college or pro by level, with its logo URL.
+- `matchup.pitcher_pitches_before`, for the pitch count.
+- **Plays are named from the engine's events**, not from the old rule that
+  called every out on a ball in the air a fly out. `beat.text`,
+  `in_play.text`, and the manifest's `play` and `description` use it:
+  "Grounds out, short to first", "Out at second, center field to short",
+  "Double play, short to second to first", "Flies out to right field".
+- **The v2 play-by-play feed uses the same names.** The naming lives in
+  `services/pbp_normalize.py` (`play_text`). Each at-bat gains `play`, and its
+  `description` reads "Batter: Play." when the engine recorded events. The v2
+  endpoints now build from the full stored record; the normalizer's allowlist
+  still decides what comes out, and it gained only `Play_Events` and
+  `Runner_Moves` (ids, positions, bases, times, results). A test feeds it a
+  game with ratings in and checks none come out. The `result` value is
+  unchanged, so a ball that dropped with the batter thrown out still has
+  `result: "flyout"` beside its correct `play`. Games stored before the engine
+  emitted events keep the old wording.
+- **Fonts:** Barlow Condensed SemiBold, Bold and ExtraBold (SIL OFL) ship in
+  `viewer/fonts/`, registered under the same family names in the browser
+  (`loadFonts`) and on the server, so text has the same widths everywhere.
+
+- **Checked in a real browser.** `npm run browser-check` drives the demo page
+  in headless Chrome or Edge: fonts, faces and logos load, a reel plays and
+  advances on its own, pause, scrub and speed work, and the full and condensed
+  games play. Its first run found a real bug (faces used a Node-only facesjs
+  call); the browser now draws faces the way the interface does.
+- Later visual changes: the home logo is painted in centre field in the field
+  view (not in front of the plate), and baselines start at the batter's box.
+
+Still to do in phase 4: the handoff folder for `simsn-interface-v2`.
+
+### Phase 5: whole-game playback and highlight reels
+
+API (`services/replay_highlights.py`, `services/replay_view.py`):
+
+- Every manifest entry now carries `score_before`, `bases_before`,
+  `win_probability_home` (before and after), `win_probability_swing` and
+  `highlight_score`, and more tags: `go_ahead`, `walk_off`, `great_catch`,
+  `outfield_assist`, `big_strikeout`, `high_leverage`.
+- `GET /api/v1/games/<game_id>/replay-highlights?limit=12`: every matchup that
+  scored or reached the highlight threshold, the best `limit` by score, in
+  game order, each with its `rank`.
+- **Win expectancy is a small static model**, not a table fitted to this
+  league: run expectancy for the bases and outs, and a normal spread for the
+  runs still to come. It ranks plays; it is not a stat to publish.
+- Highlight score: 100 times the swing in win expectancy, plus 6 a run, and
+  bonuses for a go-ahead run (10), a walk-off (30), a home run (12), a double
+  play (10), an outfield assist (10), a catch the engine rated 35% or less
+  (6 to 27) and a strikeout that moved the game (4). Threshold 14. All of it
+  is in one function and easy to retune.
+- In the test game (7-5): 10 highlights of 75 matchups, covering all 12 runs.
+- The v2 feed's `result` is now `out`, not `flyout`, when a ball in the air
+  was not caught and the out was made on the bases.
+
+Viewer:
+
+- `gameSequence(entries, teams, mode)` lists what to play. `full`: every
+  pitch. `condensed`: the deciding pitch or play of every matchup.
+  `highlights`: the reel, deciding pitch or play only.
+- `playGame(canvas, { items, loadView, final })` plays the list on one canvas,
+  fetching each view as it arrives and the next ahead of time.
+- Cards: the inning and score at each half-inning in a game; where the game
+  stood before each highlight; the final score at the end.
+- A matchup can start at any beat (`startBeat`); skipped pitches still show on
+  the strike zone and in the count.
+- The demo page plays the bundled reference game in all three modes.
+
 ### Engine bug fixes (2026-12-06, change outcomes)
 
 Asked for after the findings below. Unlike the phase 1 edits, these change
@@ -584,11 +680,11 @@ need another look.
 3. **A steal attempt can be followed by a pitch in the same action** (rare,
    not changed): the action carries `Is_StealAttempt` and a pitch result
    together. The view shows it as two beats.
-4. **A caught fly ball does not always retire the batter. Not changed, needs a
-   decision.** On a fly with a long hang time the engine has already moved the
-   batter off home before the catch, then looks for "the runner at home" to
-   call out and finds nobody. In 120 seeded games this happened on 50 of 1,618
-   caught flies. In 47 the batter was thrown out at a base afterwards anyway;
-   in 3 he ended up safe on second after his fly ball was caught. The fix is
-   one lookup in `defense.py` (find the batter by where he started), but it
-   changes outcomes, so it was not made without being asked.
+4. **A caught fly ball did not always retire the batter. Fixed** (asked for
+   2026-12-06). On a fly with a long hang time the engine had already moved
+   the batter off home before the catch, then looked for "the runner at home"
+   to call out and found nobody. In 120 seeded games this happened on 50 of
+   1,618 caught flies; in 3 the batter ended up safe on second. The batter is
+   now found by where he started (`defense.py`). After the fix: 0 of 1,644,
+   and scoring on the test matchup is unchanged (11.07 runs a game against
+   11.10).

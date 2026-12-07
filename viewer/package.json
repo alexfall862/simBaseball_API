@@ -1,0 +1,23 @@
+{
+  "name": "simbb-field-view",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Game replay renderer for simBaseball: draws the API's matchup view payload on a canvas.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test src/*.test.ts",
+    "build": "node scripts/build.mjs",
+    "frames": "node --import tsx scripts/render-frames.ts",
+    "browser-check": "node scripts/browser-check.mjs"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "0.1.68",
+    "@types/node": "22.10.2",
+    "esbuild": "0.24.2",
+    "facesjs": "^4.3.3",
+    "playwright-core": "^1.49.1",
+    "tsx": "4.19.2",
+    "typescript": "5.7.2"
+  }
+}

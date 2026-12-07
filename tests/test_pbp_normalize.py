@@ -222,6 +222,67 @@ def test_real_sample_normalizes():
         print("    -", ab["description"])
 
 
+# --------------------------------------------------------------------------- #
+# Plays named from the engine's events (stored full record, internal view)
+# --------------------------------------------------------------------------- #
+
+FIXTURE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "fixtures", "replay_game.pbz"
+)
+
+
+def test_v2_names_plays_from_events_and_leaks_nothing():
+    """The v2 feed is built from the full stored record (ratings included).
+    It must name plays from the events and copy none of the internals out."""
+    if not os.path.exists(FIXTURE_PATH):
+        return
+    from services.pbp_codec import decode_blob
+
+    with open(FIXTURE_PATH, "rb") as f:
+        raw = decode_blob(f.read())
+    assert any("Interaction_Data" in a for a in raw)        # the input does hold internals
+
+    out = N.normalize_game(raw, 1, "HOM", "AWY", include_events=True)
+    text = json.dumps(out)
+    for marker in ("Interaction_Data", "At_Bat_Modifiers", "Viz", "eff_", "Play_Events",
+                   "Runner_Moves", "Play_Timing", "Timing_Diagnostics", "Catch Probability",
+                   "batter_speed", "fielder_field", "swing_prob", "pitch_ovr", "throw_time"):
+        assert marker not in text, marker
+
+    in_play = [ab for ab in out["at_bats"] if ab["result_detail"]]
+    assert in_play and all(ab["play"] for ab in in_play)
+    for ab in in_play:
+        assert ab["description"] == f"{ab['batter']['name']}: {ab['play']}." or " score" in ab["description"]
+    plays = {ab["play"] for ab in in_play}
+    assert any(p.startswith("Grounds out, ") for p in plays)
+    assert any(p.startswith(("Flies out to ", "Pops out to ")) for p in plays)
+    # "flyout" now means caught. An out made on the bases after the ball dropped is "out".
+    for ab in in_play:
+        caught = ab["play"].startswith(("Flies out", "Pops out", "Sacrifice fly"))
+        assert (ab["result"] == "flyout") == caught, (ab["result"], ab["play"])
+    # At-bats with no ball in play keep the old wording.
+    others = [ab for ab in out["at_bats"] if not ab["result_detail"]]
+    assert others and all(ab["play"] is None for ab in others)
+
+
+def test_v2_without_events_keeps_the_old_wording():
+    """Games stored before the engine emitted events: no play name, old description."""
+    if not os.path.exists(SAMPLE_PATH):
+        return
+    with open(SAMPLE_PATH, encoding="utf-8") as f:
+        raw = json.load(f)
+    out = N.normalize_game(raw, 1, "HOM", "AWY")
+    assert all(ab["play"] is None for ab in out["at_bats"])
+    assert any(" grounds out" in ab["description"] or " flies out" in ab["description"]
+               for ab in out["at_bats"])
+
+
+def test_play_keys_are_readable_but_internals_still_are_not():
+    assert N._is_allowed_key("Play_Events") and N._is_allowed_key("Runner_Moves")
+    for blocked in ("Viz", "Play_Timing", "Interaction_Data"):
+        assert not N._is_allowed_key(blocked), blocked
+
+
 def _run_standalone():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     passed = 0

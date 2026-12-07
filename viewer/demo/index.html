@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>simBaseball replay viewer</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #0a101c; color: #e8ecf3; font: 15px/1.4 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 20px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 12px; }
+  canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #0d1626; border-radius: 8px; }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  button, select { background: #1b2740; color: inherit; border: 1px solid #2c3b5c; border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+  button:hover { background: #24345a; }
+  input[type=range] { flex: 1; min-width: 200px; }
+  #time { font-variant-numeric: tabular-nums; min-width: 96px; text-align: right; color: #9aa6b8; }
+  #what { color: #9aa6b8; margin-top: 10px; min-height: 2.8em; }
+  #error { color: #f87171; margin-top: 10px; white-space: pre-wrap; }
+  ol { margin: 14px 0 0; padding: 0; list-style: none; max-height: 260px; overflow: auto; border: 1px solid #1f2b45; border-radius: 8px; }
+  li { padding: 6px 12px; cursor: pointer; border-bottom: 1px solid #141d31; display: flex; gap: 10px; }
+  li:hover { background: #141d31; }
+  li.on { background: #1b2740; }
+  li span:first-child { color: #9aa6b8; min-width: 92px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>simBaseball replay viewer</h1>
+  <canvas id="stage" width="960" height="540"></canvas>
+  <div class="row">
+    <button id="prev" title="Previous matchup">&#9664;&#9664;</button>
+    <button id="toggle">Play</button>
+    <button id="next" title="Next matchup">&#9654;&#9654;</button>
+    <input id="scrub" type="range" min="0" max="1000" value="0" title="Position within this matchup">
+    <span id="time">0.0 / 0.0 s</span>
+    <select id="speed" title="Playback speed">
+      <option value="0.5">0.5&times;</option><option value="1" selected>1&times;</option><option value="2">2&times;</option>
+    </select>
+  </div>
+  <div class="row">
+    <label>Play <select id="mode">
+      <option value="highlights">Highlight reel</option>
+      <option value="condensed">Condensed game (deciding pitch of every matchup)</option>
+      <option value="full">Full game (every pitch)</option>
+    </select></label>
+  </div>
+  <div id="what"></div>
+  <div id="error"></div>
+  <ol id="list"></ol>
+</main>
+<script type="module">
+// Serve the viewer folder over HTTP and open /demo/ :
+//   cd viewer && npm run build && npx serve .
+// The bundled game:  /demo/            (?mode=highlights | condensed | full)
+// A real game:       /demo/?api=http://localhost:8080&game=1234
+import { finalCard, gameSequence, loadFonts, playGame, RENDER_VERSION } from '../dist/simbb-field-view.js';
+
+const params = new URLSearchParams(location.search);
+const api = params.get('api');
+const gameId = params.get('game');
+const $ = (id) => document.getElementById(id);
+const fail = (what, e) => { $('error').textContent = `${what}\n${e?.message ?? e}`; };
+
+// Where the game's data comes from: a running API, or the game bundled in reference/game/.
+const source = api && gameId
+  ? {
+      manifest: `${api.replace(/\/$/, '')}/api/v1/games/${gameId}/replay-manifest`,
+      highlights: `${api.replace(/\/$/, '')}/api/v1/games/${gameId}/replay-highlights`,
+      view: (n) => `${api.replace(/\/$/, '')}/api/v1/games/${gameId}/replay/${n}/view`,
+    }
+  : { manifest: '../reference/game/manifest.json', highlights: '../reference/game/highlights.json', view: (n) => `../reference/game/${n}.json` };
+
+async function getJson(url) {
+  const res = await fetch(url);
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error === 'not_retained' ? 'This game has no stored play-by-play.' : (body.message || res.statusText));
+  return body;
+}
+
+let game = null;
+let items = [];
+const state = { index: -1, ended: false, errors: [], itemsShown: 0 };
+window.__demo = { state, get game() { return game; }, get items() { return items; } };
+
+function label(item) {
+  const e = item.entry;
+  return `${e.half === 'top' ? 'Top' : 'Bot'} ${e.inning}`;
+}
+
+async function start(mode) {
+  $('error').textContent = '';
+  game?.destroy();
+  state.index = -1;
+  state.ended = false;
+  state.itemsShown = 0;
+  let manifest;
+  let entries;
+  try {
+    manifest = await getJson(source.manifest);
+    entries = mode === 'highlights' ? (await getJson(source.highlights)).highlights : manifest.matchups;
+  } catch (e) {
+    return fail('Could not load the game.', e);
+  }
+  items = gameSequence(entries, manifest.teams, mode);
+  $('list').replaceChildren(...items.map((item, i) => {
+    const li = document.createElement('li');
+    const where = document.createElement('span');
+    where.textContent = label(item);
+    const text = document.createElement('span');
+    text.textContent = item.entry.description ?? '';
+    li.append(where, text);
+    li.onclick = () => game.goTo(i);
+    return li;
+  }));
+  game = playGame($('stage'), {
+    items,
+    loadView: (n) => getJson(source.view(n)),
+    final: finalCard(manifest.teams, manifest.final),
+    speed: Number($('speed').value),
+    startAt: Math.max(0, Math.min(Number(params.get('at') || 0), items.length - 1)),
+    onItem(i, item, view, assets) {
+      state.index = i;
+      state.itemsShown += 1;
+      [...$('list').children].forEach((li, k) => li.classList.toggle('on', k === i));
+      $('list').children[i]?.scrollIntoView({ block: 'nearest' });
+      state.faces = assets.faces.size;
+      state.logos = Object.values(assets.logos).filter(Boolean).length;
+      $('what').textContent = `${i + 1} of ${items.length}  ·  ${label(item)}  ·  ${item.entry.description ?? ''}  (view v${view.view_version}, renderer v${RENDER_VERSION})`;
+    },
+    onTime(t, total) {
+      $('scrub').value = String(Math.round((t / total) * 1000));
+      $('time').textContent = `${(t / 1000).toFixed(1)} / ${(total / 1000).toFixed(1)} s`;
+    },
+    onEnd() { state.ended = true; $('toggle').textContent = 'Play'; },
+    onError(e) { state.errors.push(String(e?.message ?? e)); fail('Could not load a matchup.', e); },
+  });
+  $('toggle').textContent = 'Pause';
+  game.play();
+}
+
+$('toggle').onclick = () => {
+  if (!game) return;
+  if (game.playing) { game.pause(); $('toggle').textContent = 'Play'; }
+  else { game.play(); $('toggle').textContent = 'Pause'; }
+};
+$('scrub').oninput = () => { const p = game?.current; if (p) p.seek((Number($('scrub').value) / 1000) * p.durationMs); };
+$('speed').onchange = () => game?.setSpeed(Number($('speed').value));
+$('prev').onclick = () => game?.previous();
+$('next').onclick = () => game?.next();
+$('mode').onchange = () => start($('mode').value);
+
+// The graphics fonts, once, before anything is drawn.
+await loadFonts('../fonts').catch((e) => fail('Fonts did not load.', e));
+const first = ['highlights', 'condensed', 'full'].includes(params.get('mode')) ? params.get('mode') : 'highlights';
+$('mode').value = first;
+await start(first);
+window.__demo.ready = true;
+</script>
+</body>
+</html>

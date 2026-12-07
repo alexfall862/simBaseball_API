@@ -63,6 +63,11 @@ _ALLOWED_BASERUNNER_KEYS = frozenset({
 # Flags: every Is_* key plus these two are allowed.
 _ALLOWED_FLAG_KEYS = frozenset({"AB_Over", "WP_Descriptions"})
 
+# The engine's record of a play: who fielded, who threw to whom, where each
+# runner ended. Ids, positions, bases, times and results only, no ratings.
+# Read to name the play; never copied to the output.
+_ALLOWED_PLAY_KEYS = frozenset({"Play_Events", "Runner_Moves"})
+
 
 def _is_allowed_key(key: str) -> bool:
     """True if ``key`` is a raw key this module is permitted to read."""
@@ -74,7 +79,7 @@ def _is_allowed_key(key: str) -> bool:
         return True
     if key in _ALLOWED_BASERUNNER_KEYS:
         return True
-    if key in _ALLOWED_FLAG_KEYS:
+    if key in _ALLOWED_FLAG_KEYS or key in _ALLOWED_PLAY_KEYS:
         return True
     return isinstance(key, str) and key.startswith("Is_")
 
@@ -305,6 +310,133 @@ def _runner_for_baserunning(raw: Dict[str, Any], kind: str) -> Optional[Dict[str
     return on_first or on_second or on_third
 
 
+
+# --------------------------------------------------------------------------- #
+# Naming a ball in play from the engine's recorded events
+# --------------------------------------------------------------------------- #
+
+# Play_Events keys that may be shown. Everything the engine records there is
+# ids, positions, bases, times and results; this list keeps it that way.
+_PLAY_EVENT_KEYS = ("seq", "type", "t", "fielder", "to_fielder", "thrower", "receiver",
+               "base", "from_base", "runner_id", "throw_time", "catch_time",
+               "runner_time", "is_force", "result", "error_kind", "close")
+
+
+def clean_play_events(events: Any) -> Optional[List[Dict[str, Any]]]:
+    if not isinstance(events, list):
+        return None
+    return [{k: e[k] for k in _PLAY_EVENT_KEYS if k in e} for e in events if isinstance(e, dict)]
+
+
+# Words for naming a play from its recorded events.
+_POSITION_WORDS = {
+    "pitcher": "pitcher", "starter": "pitcher", "relief": "pitcher", "reliever": "pitcher",
+    "closer": "pitcher", "catcher": "catcher", "firstbase": "first", "secondbase": "second",
+    "shortstop": "short", "thirdbase": "third", "leftfield": "left field",
+    "centerfield": "center field", "rightfield": "right field",
+}
+_BASE_WORDS = {1: "first", 2: "second", 3: "third", 4: "home"}
+_FIELD_WORDS = {
+    "far left": "left", "left": "left", "center left": "left-center", "dead center": "center",
+    "center right": "right-center", "right": "right", "far right": "right",
+}
+_HIT_WORDS = {"single": "Single", "double": "Double", "triple": "Triple",
+              "inside_the_park_hr": "Inside-the-park home run"}
+_INFIELD_DEPTHS = ("deep_if", "middle_if", "shallow_if", "mound", "catcher")
+
+def _pos_word(ref: Any) -> str:
+    position = (ref or {}).get("position") if isinstance(ref, dict) else None
+    return _POSITION_WORDS.get((position or "").lower(), "the fielder")
+
+
+def _throw_chain(throws: List[Dict[str, Any]]) -> str:
+    """'short to second to first' from a run of throw events."""
+    words: List[str] = []
+    for t in throws:
+        a, b = _pos_word(t.get("fielder")), _pos_word(t.get("to_fielder"))
+        if not words:
+            words.append(a)
+        if b != words[-1]:
+            words.append(b)
+    return " to ".join(words)
+
+
+def play_text(result: Optional[str], direction: Optional[str], depth: Optional[str],
+              trajectory: Optional[str], events: Optional[List[Dict[str, Any]]],
+              runner_moves: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """
+    Name a ball in play from what the engine recorded happening, e.g.
+    "Grounds out, short to first" or "Out at second, center field to short".
+
+    The play-by-play's own result calls every out on a ball in the air a fly
+    out, which is wrong when the ball dropped and the batter was thrown out on
+    the bases. Returns None when there are no events to name it from (games
+    stored before the engine emitted them).
+    """
+    if not events:
+        return None
+    where = _FIELD_WORDS.get((direction or "").lower())
+    first = events[0]
+    kind = first.get("type")
+    throws = [e for e in events if e.get("type") == "throw"]
+    out_throws = [e for e in throws if e.get("result") == "out"]
+    batter = next((m for m in (runner_moves or []) if m.get("from") == 0), None)
+    batter_id = batter.get("runner_id") if batter else None
+    error = next((e for e in events if e.get("result") == "error"), None)
+
+    if kind == "home_run":
+        return "Home run" + (f" to {where}" if where else "")
+
+    if kind == "catch" and first.get("result") == "out":
+        verb = "Pops out" if (depth or "") in _INFIELD_DEPTHS else "Flies out"
+        text = f"{verb} to {_pos_word(first.get('fielder'))}"
+        doubled = next((e for e in out_throws if e.get("runner_id") != batter_id), None)
+        if doubled:
+            text += f", runner doubled off at {_BASE_WORDS.get(doubled.get('base'), 'the base')}"
+        elif any(e.get("type") == "tag_up" and e.get("base") == 4 for e in events):
+            text = "Sacrifice fly" + text[len(verb):]
+        return text
+
+    if result in _HIT_WORDS:
+        word = _HIT_WORDS[result]
+        if error is not None and result == "single" and not batter_reached_on_hit(events):
+            who = error.get("to_fielder") if error.get("error_kind") == "catch" and error.get("type") == "throw" else error.get("fielder")
+            return f"Reaches on an error by {_pos_word(who)}"
+        if result == "single" and (depth or "") in _INFIELD_DEPTHS:
+            return f"Infield single to {_pos_word(first.get('fielder'))}"
+        return word + (f" to {where}" if where else "")
+
+    # An out with no catch: someone was thrown out.
+    if not out_throws:
+        return None
+    batter_out = next((e for e in out_throws if e.get("runner_id") == batter_id), None)
+    if len(out_throws) >= 2:
+        label = "Triple play" if len(out_throws) >= 3 else "Double play"
+        return f"{label}, {_throw_chain(out_throws)}"
+    only = out_throws[0]
+    chain = _throw_chain([only])
+    base = _BASE_WORDS.get(only.get("base"), "the base")
+    if batter_out is None:
+        return f"Fielder's choice, out at {base}, {chain}"
+    if only.get("base") == 1:
+        if trajectory == "ground":
+            if " to " not in chain:
+                return f"Grounds out to {chain}, unassisted"
+            return f"Grounds out, {chain}"
+        return f"Out at first, {chain}"
+    return f"Out at {base}, {chain}"
+
+
+def batter_reached_on_hit(events: List[Dict[str, Any]]) -> bool:
+    """False when the only reason the batter is on base is an error on the play at him."""
+    first = events[0]
+    if first.get("type") == "catch" and first.get("result") == "error":
+        return False
+    throw = next((e for e in events if e.get("type") == "throw"), None)
+    return not (throw is not None and throw.get("result") == "error" and throw.get("base") == 1
+                and first.get("type") == "fielded" and len(events) <= 3 and throw.get("is_force"))
+
+
 # --------------------------------------------------------------------------- #
 # Normalize one raw action -> one v2 action
 # --------------------------------------------------------------------------- #
@@ -365,6 +497,17 @@ def normalize_action(raw: Dict[str, Any]) -> Dict[str, Any]:
                 "fielder": _player(_get(raw, "Targeted Defender")),
                 "errors": _errors(raw),
             }
+            moves = _get(raw, "Runner_Moves")
+            events = clean_play_events(_get(raw, "Play_Events"))
+            if action["result"] == "flyout" and events and not (
+                    events[0].get("type") == "catch" and events[0].get("result") == "out"):
+                # A ball in the air that was not caught: the out was made on
+                # the bases, so it is not a fly out.
+                action["result"] = "out"
+            action["play"] = play_text(
+                action["result"], action["contact"]["hit_direction"],
+                action["contact"]["hit_depth"], action["contact"]["air_or_ground"],
+                events, moves if isinstance(moves, list) else None)
         else:
             action["contact"] = None
     else:
@@ -452,6 +595,9 @@ def _finalize_at_bat(events: List[Dict[str, Any]]) -> Dict[str, Any]:
         "batter": anchor.get("batter"),
         "pitcher": anchor.get("pitcher"),
         "result": result,
+        # The play named from the engine's events ("Grounds out, short to
+        # first"); None when the game was stored before the engine emitted them.
+        "play": closing.get("play") if closing else None,
         "result_detail": result_detail,
         "rbi": runs,            # runs driven in on this at-bat (== runs scored)
         "runs_scored": [        # [{id}] of runners who scored
@@ -542,6 +688,13 @@ def describe(at_bat: Dict[str, Any]) -> str:
         if steals:
             return _describe_baserunning(steals[-1])
         return f"{batter} -- at-bat incomplete."
+
+    if at_bat.get("play"):
+        # Named from what happened on the field.
+        sentence = f"{batter}: {at_bat['play']}."
+        if runs:
+            sentence += f" {runs} run{'s' if runs != 1 else ''} score{'' if runs != 1 else 's'}."
+        return sentence
 
     verb = _RESULT_VERBS.get(result, result.replace("_", " "))
     sentence = f"{batter} {verb}"

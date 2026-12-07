@@ -2310,11 +2310,13 @@ def get_game_play_by_play(game_id: int):
                            message=f"No results for game {game_id}"), 404
 
         from services.pbp_codec import load_pbp
-        data = load_pbp(row) or []
 
         if fmt != "v2":
-            return jsonify(game_id=game_id, play_by_play=data), 200
+            return jsonify(game_id=game_id, play_by_play=load_pbp(row) or []), 200
 
+        # v2 reads the full stored record so plays can be named from the
+        # engine's events. The normalizer copies only allowlisted fields out.
+        data = load_pbp(row, internal=True) or []
         from services.pbp_normalize import normalize_game
         result = normalize_game(
             data, game_id, row["home_abbrev"], row["away_abbrev"],
@@ -2378,6 +2380,19 @@ def get_game_replay_manifest(game_id: int):
     """
     from services.replay_view import manifest_for_game
     return _replay_response(lambda conn: manifest_for_game(conn, game_id))
+
+
+@games_bp.get("/games/<int:game_id>/replay-highlights")
+def get_game_replay_highlights(game_id: int):
+    """
+    The game's highlight reel: every scoring play plus the best defensive and
+    high-leverage matchups, the top ``limit`` (default 12, max 60) by score,
+    in game order. Each item is a manifest entry with its ``rank``. Play each
+    with /games/<id>/replay/<n>/view.
+    """
+    from services.replay_view import highlights_for_game
+    limit = request.args.get("limit", type=int)
+    return _replay_response(lambda conn: highlights_for_game(conn, game_id, limit))
 
 
 @games_bp.get("/games/<int:game_id>/replay/<int:n>/view")
@@ -2890,7 +2905,8 @@ def export_play_by_play_endpoint():
 
     def _norm(row):
         try:
-            plays = load_pbp(row)
+            # Internal view: the normalizer's allowlist decides what comes out.
+            plays = load_pbp(row, internal=True)
             if not plays:
                 return None
             return normalize_game(
