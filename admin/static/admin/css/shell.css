@@ -94,6 +94,8 @@ body.sidebar-collapsed .main { margin-left: var(--sidebar-collapsed); }
 
 /* ---- Login gate ---- */
 .login-gate { position: fixed; inset: 0; background: var(--bg-dark); display: flex; align-items: center; justify-content: center; z-index: 500; }
+/* Classes above set display:flex, which beats the UA's [hidden] rule. */
+[hidden] { display: none !important; }
 .login-card { width: 360px; background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 28px; box-shadow: var(--shadow-lg); }
 .login-card h1 { font-size: 1.4rem; margin-bottom: 4px; }
 .login-card p { color: var(--text-muted); font-size: 0.85rem; margin-bottom: 18px; }

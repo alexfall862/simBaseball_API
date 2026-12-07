@@ -8,7 +8,7 @@ import { field, formGrid, readForm } from '../../ui/form.js';
 import { confirm } from '../../ui/modal.js';
 import { toast } from '../../ui/toast.js';
 import { progressWidget, runTracked } from '../../ui/task-runner.js';
-import { refreshTimestamp, refreshSummary } from '../../main.js';
+import { refreshTimestamp, refreshSummary } from '../../core/live.js';
 
 const STEP_LINKS = {
   world_series: { href: '#/season/playoffs', label: 'Playoffs tab' },

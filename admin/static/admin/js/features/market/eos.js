@@ -8,7 +8,7 @@ import { badge, phaseBadge } from '../../ui/badge.js';
 import { confirm } from '../../ui/modal.js';
 import { toast } from '../../ui/toast.js';
 import { progressWidget, runTracked } from '../../ui/task-runner.js';
-import { refreshTimestamp, refreshSummary } from '../../main.js';
+import { refreshTimestamp, refreshSummary } from '../../core/live.js';
 import { orgSelect, txContext, levelName, money } from './_shared.js';
 
 const EOS_LABELS = {

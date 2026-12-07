@@ -13,7 +13,7 @@ import { openModal, confirm, showResult } from '../../ui/modal.js';
 import { toast } from '../../ui/toast.js';
 import { progressWidget, runTracked } from '../../ui/task-runner.js';
 import { loadTypes, typeByName, paramFields, readParams, scheduleLabel, PRESETS } from './_shared.js';
-import { refreshSummary } from '../../main.js';
+import { refreshSummary } from '../../core/live.js';
 
 export async function mount(el, ctx) {
   setHtml(el, html`
@@ -44,7 +44,7 @@ export async function mount(el, ctx) {
       <div id="adhoc-progress"></div>
     </div>`);
 
-  const { types, defaultTimezone } = await loadTypes();
+  const { types, defaultTimezone, calendarCategories } = await loadTypes();
   const progress = progressWidget(q(el, '#jobs-progress'));
   const adhocProgress = progressWidget(q(el, '#adhoc-progress'));
 
@@ -179,13 +179,14 @@ export async function mount(el, ctx) {
         ${formGrid([
           field.text('name', 'Name', { value: cur.name ?? init.name ?? '' }),
           `<div class="form-group"><label for="f-job_type">Job type</label><select id="f-job_type" name="job_type">${groupedTypeOptions(types, cur.job_type || init.job_type)}</select></div>`,
-          field.select('schedule_kind', 'Schedule', [{ value: 'cron', label: 'Cron' }, { value: 'interval', label: 'Interval' }, { value: 'once', label: 'Once' }, { value: 'manual', label: 'Manual only' }], { value: kind }),
+          field.select('schedule_kind', 'Schedule', [{ value: 'cron', label: 'Cron' }, { value: 'interval', label: 'Interval' }, { value: 'once', label: 'Once' }, { value: 'planned', label: 'Planned date (run by hand)' }, { value: 'manual', label: 'Manual only' }], { value: kind }),
           field.text('timezone', 'Timezone', { value: cur.timezone || init.timezone || defaultTimezone }),
         ])}
         <p class="text-muted small mb-2" id="ed-desc">${html`${spec ? spec.description : ''}`}</p>
         ${kind === 'cron' ? formGrid([field.text('cron_expr', 'Cron expression (min hour dom mon dow)', { value: cur.cron_expr || init.cron_expr || '0 6 * * *', help: 'e.g. "0 6 * * *" daily 06:00 · "0 6 * * 1-5" weekdays · "*/30 * * * *" every 30 min' })]) : ''}
         ${kind === 'interval' ? formGrid([field.number('interval_s', 'Interval (seconds)', { value: cur.interval_s || init.interval_s || 86400, min: 60, help: '3600 = hourly, 86400 = daily' })]) : ''}
         ${kind === 'once' ? formGrid([field.datetime('run_at', 'Run at (your local time)', { value: cur.run_at || toLocalInput(init.run_at) })]) : ''}
+        ${kind === 'planned' ? formGrid([field.datetime('run_at', 'Planned for (your local time)', { value: cur.run_at || toLocalInput(init.run_at), help: 'Shown on the league calendar at this time. The scheduler does not run it: use Run now when the day comes. After the date it shows as delayed until it has run.' })]) : ''}
         <h4 class="mb-1">Parameters</h4>
         <div class="form-grid" id="ed-params">${spec ? paramFields(spec, cur.params || init.params || {}).join('') : ''}</div>
         <h4 class="mb-1">Guards</h4>
@@ -195,6 +196,13 @@ export async function mount(el, ctx) {
           field.checkbox('g_pause_on_failure', 'Disable the job after a failed run', { checked: (cur.guards ? cur.guards.pause_on_failure : (init.guards ? init.guards.pause_on_failure : true)) !== false }),
           field.number('g_max_runs', 'Max runs (blank = unlimited)', { value: (cur.guards && cur.guards.max_runs) || (init.guards && init.guards.max_runs) || '' }),
           field.checkbox('enabled', 'Enabled', { checked: cur.enabled !== undefined ? cur.enabled : init.enabled !== false }),
+        ])}
+        <h4 class="mb-1">League calendar</h4>
+        ${formGrid([
+          field.select('cal_public', 'Public calendar', [{ value: '', label: `Category default${spec ? ` (${catDefault(spec)})` : ''}` }, { value: '1', label: 'Show' }, { value: '0', label: 'Hide' }], { value: calVal(cur, init, 'calendar_public') }),
+          field.select('cal_category', 'Category', [{ value: '', label: `Job type default${spec ? ` (${catLabel(spec.calendar_category)})` : ''}` }, ...Object.entries(calendarCategories || {}).map(([k, v]) => ({ value: k, label: v.label }))], { value: calVal(cur, init, 'calendar_category') }),
+          field.text('cal_title', 'Calendar title (optional)', { value: calVal(cur, init, 'calendar_title'), help: 'Overrides the projected label. Placeholders: {week} {subweek} {round} {year} {title}.' }),
+          field.text('cal_note', 'Note shown to users (optional)', { value: calVal(cur, init, 'calendar_note') }),
         ])}
         <pre class="result-box" id="ed-preview"></pre>`;
       q(body, '[name="job_type"]').addEventListener('change', render);
@@ -206,14 +214,25 @@ export async function mount(el, ctx) {
       const spec = typeByName(f.job_type);
       return { name: f.name, job_type: f.job_type, schedule_kind: f.schedule_kind, timezone: f.timezone, cron_expr: f.cron_expr, interval_s: f.interval_s,
         run_at: f.run_at, params: spec ? readParams(body, spec) : {}, enabled: f.enabled,
+        calendar_public: f.cal_public === '' || f.cal_public == null ? null : f.cal_public === '1',
+        calendar_category: f.cal_category || null, calendar_title: f.cal_title || null, calendar_note: f.cal_note || null,
         guards: { require_phase: f.g_require_phase || [], skip_if_run_games: f.g_skip_if_run_games, pause_on_failure: f.g_pause_on_failure, max_runs: f.g_max_runs || null } };
     }
     function collect() {
       const d = collectRaw();
       if (!d.name) { toast.warn('Name is required'); return null; }
       if (d.schedule_kind === 'cron' && !d.cron_expr) { toast.warn('Cron expression is required'); return null; }
-      if (d.schedule_kind === 'once' && d.run_at) d.run_at = new Date(d.run_at).toISOString();
+      if ((d.schedule_kind === 'once' || d.schedule_kind === 'planned') && d.run_at) d.run_at = new Date(d.run_at).toISOString();
+      if (d.schedule_kind === 'planned' && !d.run_at) { toast.warn('A planned job needs a date'); return null; }
       return d;
+    }
+    function catLabel(k) { return (calendarCategories && calendarCategories[k] && calendarCategories[k].label) || k || 'League admin'; }
+    function catDefault(spec) { const c = calendarCategories && calendarCategories[spec.calendar_category]; return c && c.public ? 'shown' : 'hidden'; }
+    function calVal(cur, init, key) {
+      const short = { calendar_public: 'calendar_public', calendar_category: 'calendar_category', calendar_title: 'calendar_title', calendar_note: 'calendar_note' }[key];
+      const v = cur[short] !== undefined ? cur[short] : init[short];
+      if (key === 'calendar_public') return v === true ? '1' : v === false ? '0' : '';
+      return v ?? '';
     }
     render();
     void h;

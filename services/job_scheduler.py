@@ -83,6 +83,10 @@ _DDL = [
       last_run_at   DATETIME NULL,
       last_status   VARCHAR(16)  NULL,
       runs_count    INT NOT NULL DEFAULT 0,
+      calendar_public   TINYINT(1)   NULL,
+      calendar_title    VARCHAR(160) NULL,
+      calendar_category VARCHAR(32)  NULL,
+      calendar_note     VARCHAR(500) NULL,
       created_at    DATETIME NOT NULL,
       updated_at    DATETIME NOT NULL,
       INDEX idx_sj_due (enabled, next_run_at)
@@ -137,7 +141,55 @@ def ensure_schema(engine) -> None:
             for ddl in _DDL:
                 conn.execute(text(ddl))
             conn.execute(text("INSERT IGNORE INTO scheduler_state (id) VALUES (1)"))
+            # Calendar columns (migrations/scheduled_jobs_calendar.sql is the same DDL).
+            have = {r[0] for r in conn.execute(text(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'scheduled_jobs'")).all()}
+            for col, ddl in _CALENDAR_COLUMNS:
+                if col not in have:
+                    conn.execute(text(f"ALTER TABLE scheduled_jobs ADD COLUMN {col} {ddl}"))
         _schema_ready = True
+
+
+_CALENDAR_COLUMNS = [
+    ("calendar_public", "TINYINT(1) NULL"),
+    ("calendar_title", "VARCHAR(160) NULL"),
+    ("calendar_category", "VARCHAR(32) NULL"),
+    ("calendar_note", "VARCHAR(500) NULL"),
+]
+SCHEDULE_KINDS = ("cron", "interval", "once", "planned", "manual")
+
+
+def _calendar_fields(data: Dict[str, Any], cur: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Validate the calendar_* fields of a job create/update body."""
+    from services.league_events import CATEGORIES
+    cur = cur or {}
+
+    def pick(k):
+        return data[k] if k in data else cur.get(k)
+
+    pub = pick("calendar_public")
+    if pub in ("", "default"):
+        pub = None
+    if pub is not None:
+        pub = 1 if (pub in (True, 1, "1", "true", "yes", "on")) else 0
+    cat = pick("calendar_category") or None
+    if cat is not None and cat not in CATEGORIES:
+        raise ValueError(f"calendar_category must be one of {', '.join(CATEGORIES)}")
+    title = (pick("calendar_title") or "").strip()[:160] or None
+    note = (pick("calendar_note") or "").strip()[:500] or None
+    return {"cal_public": pub, "cal_title": title, "cal_category": cat, "cal_note": note}
+
+
+def _calendar_changed(job_type: Optional[str] = None) -> None:
+    """Drop cached calendars; tell websocket clients unless the change was a
+    run of a job type that never appears on the public calendar."""
+    try:
+        from services.league_events import invalidate, CATEGORIES, JOB_CATEGORY
+        broadcast = job_type is None or CATEGORIES[JOB_CATEGORY.get(job_type, "admin")]["public"]
+        invalidate(broadcast=broadcast)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +217,14 @@ def compute_next_run(schedule_kind: str, cron_expr: Optional[str], interval_s: O
                      run_at: Optional[datetime], tz_name: str, after: Optional[datetime] = None) -> Optional[datetime]:
     """Return the next fire time as naive UTC, or None for manual/one-off done."""
     now = after or utcnow()
+    if schedule_kind not in SCHEDULE_KINDS:
+        raise ValueError(f"unknown schedule_kind '{schedule_kind}'")
     if schedule_kind == "manual":
+        return None
+    if schedule_kind == "planned":
+        # An announced date; the scheduler never fires it (the admin runs it).
+        if run_at is None:
+            raise ValueError("run_at is required for planned schedules")
         return None
     if schedule_kind == "once":
         if run_at is None:
@@ -239,6 +298,8 @@ def job_row_to_dict(r) -> Dict[str, Any]:
     for k in ("run_at", "next_run_at", "last_run_at", "created_at", "updated_at"):
         d[k] = _iso(d.get(k))
     d["enabled"] = bool(d.get("enabled"))
+    if "calendar_public" in d:
+        d["calendar_public"] = None if d["calendar_public"] is None else bool(d["calendar_public"])
     return d
 
 
@@ -280,17 +341,22 @@ def create_job(engine, data: Dict[str, Any]) -> Dict[str, Any]:
         guards["require_phase"] = list(spec.phases)
     guards.setdefault("skip_if_run_games", True)
     guards.setdefault("pause_on_failure", True)
+    cal = _calendar_fields(data)
     now = utcnow()
     with engine.begin() as conn:
         res = conn.execute(text("""
             INSERT INTO scheduled_jobs (name, job_type, params_json, schedule_kind, cron_expr, interval_s, run_at,
-                                        timezone, enabled, guards_json, next_run_at, created_at, updated_at)
-            VALUES (:name, :job_type, :params, :kind, :cron, :interval_s, :run_at, :tz, :enabled, :guards, :next_run, :now, :now)
+                                        timezone, enabled, guards_json, next_run_at,
+                                        calendar_public, calendar_title, calendar_category, calendar_note,
+                                        created_at, updated_at)
+            VALUES (:name, :job_type, :params, :kind, :cron, :interval_s, :run_at, :tz, :enabled, :guards, :next_run,
+                    :cal_public, :cal_title, :cal_category, :cal_note, :now, :now)
         """), {"name": str(data.get("name") or spec.title)[:120], "job_type": spec.name, "params": _dumps(params),
                "kind": kind, "cron": cron_expr, "interval_s": interval_s, "run_at": run_at, "tz": tz_name,
                "enabled": 1 if data.get("enabled", True) else 0, "guards": _dumps(guards),
-               "next_run": next_run, "now": now})
+               "next_run": next_run, "now": now, **cal})
         job_id = int(res.lastrowid)
+    _calendar_changed()
     return get_job_def(engine, job_id)
 
 
@@ -310,16 +376,20 @@ def update_job(engine, job_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     enabled = bool(data.get("enabled", cur["enabled"]))
     guards = data.get("guards", cur["guards"]) or {}
     next_run = compute_next_run(kind, cron_expr, interval_s, run_at, tz_name) if enabled else None
+    cal = _calendar_fields(data, cur)
     with engine.begin() as conn:
         conn.execute(text("""
             UPDATE scheduled_jobs SET name=:name, job_type=:job_type, params_json=:params, schedule_kind=:kind,
                    cron_expr=:cron, interval_s=:interval_s, run_at=:run_at, timezone=:tz, enabled=:enabled,
-                   guards_json=:guards, next_run_at=:next_run, updated_at=:now
+                   guards_json=:guards, next_run_at=:next_run,
+                   calendar_public=:cal_public, calendar_title=:cal_title, calendar_category=:cal_category,
+                   calendar_note=:cal_note, updated_at=:now
             WHERE id=:id
         """), {"id": job_id, "name": str(data.get("name") or cur["name"])[:120], "job_type": spec.name,
                "params": _dumps(params), "kind": kind, "cron": cron_expr, "interval_s": interval_s,
                "run_at": run_at, "tz": tz_name, "enabled": 1 if enabled else 0, "guards": _dumps(guards),
-               "next_run": next_run, "now": utcnow()})
+               "next_run": next_run, "now": utcnow(), **cal})
+    _calendar_changed()
     return get_job_def(engine, job_id)
 
 
@@ -334,6 +404,7 @@ def set_job_enabled(engine, job_id: int, enabled: bool) -> Dict[str, Any]:
     with engine.begin() as conn:
         conn.execute(text("UPDATE scheduled_jobs SET enabled=:e, next_run_at=:n, updated_at=:now WHERE id=:id"),
                      {"e": 1 if enabled else 0, "n": next_run, "now": utcnow(), "id": job_id})
+    _calendar_changed()
     return get_job_def(engine, job_id)
 
 
@@ -341,6 +412,7 @@ def delete_job(engine, job_id: int) -> bool:
     with engine.begin() as conn:
         res = conn.execute(text("DELETE FROM scheduled_jobs WHERE id=:id"), {"id": job_id})
         conn.execute(text("UPDATE job_runs SET job_id=NULL WHERE job_id=:id"), {"id": job_id})
+    _calendar_changed()
     return res.rowcount > 0
 
 
@@ -463,7 +535,8 @@ def _after_run(engine, run: Dict[str, Any], status: str) -> None:
     job_id = run.get("job_id")
     if job_id:
         with engine.begin() as conn:
-            conn.execute(text("UPDATE scheduled_jobs SET last_status=:s, runs_count=runs_count+1, updated_at=:now WHERE id=:id"),
+            conn.execute(text("UPDATE scheduled_jobs SET last_status=:s, last_run_at=:now, runs_count=runs_count+1, "
+                              "updated_at=:now WHERE id=:id"),
                          {"s": status, "now": utcnow(), "id": job_id})
             if status == "failed":
                 row = conn.execute(text("SELECT guards_json FROM scheduled_jobs WHERE id=:id"), {"id": job_id}).scalar()
@@ -472,6 +545,7 @@ def _after_run(engine, run: Dict[str, Any], status: str) -> None:
                     conn.execute(text("UPDATE scheduled_jobs SET enabled=0, next_run_at=NULL WHERE id=:id"), {"id": job_id})
                     log.warning("job %s paused after failure", job_id)
     if status == "succeeded":
+        _calendar_changed(run.get("job_type"))  # week/round/phase moved on; projections shift
         params = _loads(run.get("params_json"), {})
         for nxt in params.get("on_success", []) or []:
             try:

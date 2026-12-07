@@ -23,6 +23,7 @@ export const AREAS = [
     id: 'jobs', title: 'Jobs', icon: '⏱',
     tabs: [
       { id: 'scheduled', title: 'Scheduled Jobs', load: () => import('./jobs/scheduled.js') },
+      { id: 'calendar', title: 'League Calendar', load: () => import('./jobs/calendar.js') },
       { id: 'runs', title: 'Run History', load: () => import('./jobs/runs.js') },
       { id: 'tasks', title: 'Background Tasks', load: () => import('./jobs/tasks.js') },
       { id: 'logs', title: 'Logs', load: () => import('./jobs/logs.js') },
@@ -59,6 +60,13 @@ export const AREAS = [
       { id: 'diagnostics', title: 'Progression Diagnostics', load: () => import('./engine/diagnostics.js') },
       { id: 'rating-config', title: 'Rating Config', load: () => import('./engine/rating-config.js') },
       { id: 'calibration', title: 'Weight Calibration', load: () => import('./engine/calibration.js') },
+    ],
+  },
+  {
+    id: 'reports', title: 'Reports', icon: '▥',
+    tabs: [
+      { id: 'progression', title: 'Progression Report', load: () => import('./reports/progression.js') },
+      { id: 'explorer', title: 'Roster Explorer', load: () => import('./reports/explorer.js') },
     ],
   },
   {

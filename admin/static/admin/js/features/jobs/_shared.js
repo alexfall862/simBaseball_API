@@ -10,7 +10,7 @@ let typesCache = null;
 export async function loadTypes({ force = false } = {}) {
   if (typesCache && !force) return typesCache;
   const d = await api.get(adm('/jobs/types'), { quiet: true });
-  typesCache = { types: d.types || [], defaultTimezone: d.default_timezone || 'America/New_York' };
+  typesCache = { types: d.types || [], defaultTimezone: d.default_timezone || 'America/New_York', calendarCategories: d.calendar_categories || {} };
   return typesCache;
 }
 
@@ -60,6 +60,7 @@ export function scheduleLabel(j) {
   if (j.schedule_kind === 'cron') return `cron ${j.cron_expr} (${j.timezone})`;
   if (j.schedule_kind === 'interval') return `every ${humanSeconds(j.interval_s)}`;
   if (j.schedule_kind === 'once') return `once at ${j.run_at || '?'}`;
+  if (j.schedule_kind === 'planned') return `planned for ${j.run_at ? new Date(j.run_at).toLocaleString() : '?'} (run by hand)`;
   return 'manual';
 }
 
@@ -82,4 +83,10 @@ export const PRESETS = [
     params: {}, desc: 'Advance every open FA auction one phase every 24h while free agency is open.' },
   { name: 'Playoff round check', job_type: 'playoffs_process_and_advance', schedule_kind: 'cron', cron_expr: '30 6 * * *',
     params: { league_level: 9 }, desc: 'After the morning sim, advance the MLB bracket if the round finished.' },
+  { name: 'Open free agency (planned)', job_type: 'phase_action', schedule_kind: 'planned',
+    params: { action: 'start_free_agency' }, desc: 'Announces the date free agency opens on the league calendar; you run it by hand that day. Pair with "FA round daily".' },
+  { name: 'Draft day (planned)', job_type: 'draft_start', schedule_kind: 'planned',
+    params: {}, desc: 'Announces the draft start on the calendar; run it by hand when everyone is ready (initialize the draft first).' },
+  { name: 'Trade deadline (milestone)', job_type: 'milestone', schedule_kind: 'planned',
+    params: { title: 'Trade deadline', category: 'season' }, desc: 'A date on the calendar with no action behind it. Also good for lineup locks and announcements.' },
 ];

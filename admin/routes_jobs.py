@@ -51,7 +51,30 @@ def jobs_types():
     if guard:
         return guard
     from services.job_scheduler import registry_types, DEFAULT_TZ
-    return jsonify(ok=True, types=registry_types(), default_timezone=DEFAULT_TZ)
+    from services.league_events import CATEGORIES, JOB_CATEGORY
+    types = registry_types()
+    for t in types:
+        t["calendar_category"] = JOB_CATEGORY.get(t["job_type"], "admin")
+    return jsonify(ok=True, types=types, default_timezone=DEFAULT_TZ,
+                   calendar_categories={k: {"label": v["label"], "public": v["public"]} for k, v in CATEGORIES.items()})
+
+
+@admin_bp.get("/calendar")
+def admin_calendar():
+    """The projected league calendar as the admin sees it: private categories and
+    phase-skipped fires included unless public=1 / skipped=0."""
+    guard = _require_admin()
+    if guard:
+        return guard
+    from services.league_events import get_calendar, parse_dt
+    cats = [c for c in (request.args.get("categories") or "").split(",") if c.strip()] or None
+    try:
+        data = get_calendar(_engine(), start=parse_dt(request.args.get("from")), end=parse_dt(request.args.get("to")),
+                            public_only=request.args.get("public") == "1", categories=cats,
+                            include_skipped=request.args.get("skipped", "1") != "0", use_cache=False)
+    except ValueError as e:
+        return jsonify(ok=False, error="validation", message=str(e)), 400
+    return jsonify(ok=True, **data)
 
 
 @admin_bp.post("/jobs")
@@ -190,6 +213,9 @@ def jobs_preview():
     try:
         if kind == "cron" and b.get("cron_expr"):
             out["next_fires"] = next_fire_times(b["cron_expr"], tz, n=5)
+        elif kind == "planned":
+            out["next_fires"] = [_iso(_parse_dt(b.get("run_at")))] if b.get("run_at") else []
+            out["note"] = "planned: shown on the calendar at this time; the scheduler does not run it"
         elif kind in ("interval", "once"):
             nxt = compute_next_run(kind, None, int(b["interval_s"]) if b.get("interval_s") else None,
                                    _parse_dt(b.get("run_at")), tz)

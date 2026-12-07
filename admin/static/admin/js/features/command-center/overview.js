@@ -10,7 +10,7 @@ import { dataTable } from '../../ui/table.js';
 import { confirm } from '../../ui/modal.js';
 import { toast } from '../../ui/toast.js';
 import { progressWidget, runTracked } from '../../ui/task-runner.js';
-import { refreshSummary, refreshTimestamp } from '../../main.js';
+import { refreshSummary, refreshTimestamp } from '../../core/live.js';
 
 export async function mount(el, ctx) {
   setHtml(el, html`

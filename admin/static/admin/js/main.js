@@ -1,6 +1,6 @@
 // main.js — boot: auth gate, shell chrome, router, live state.
 
-import { api, v1, adm, setAdminPassword } from './core/api.js';
+import { api, adm, setAdminPassword } from './core/api.js';
 import { bus } from './core/bus.js';
 import { store, prefs } from './core/store.js';
 import { registerAreas, getAreas, startRouter, navigate, buildHash, remount } from './core/router.js';
@@ -10,6 +10,7 @@ import { phaseBadge, subweekPips, subweekFlagsFromTs } from './ui/badge.js';
 import { toast } from './ui/toast.js';
 import { leagueYearSelect } from './ui/selectors.js';
 import { AREAS } from './features/index.js';
+import { refreshTimestamp, refreshSummary } from './core/live.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -175,27 +176,6 @@ function openPalette() {
 }
 
 // ---------------------------------------------------------------- live state
-export async function refreshTimestamp() {
-  try {
-    const ts = await api.get(v1('/games/timestamp'), { quiet: true });
-    store.set({ ts });
-    return ts;
-  } catch (e) {
-    return null;
-  }
-}
-
-export async function refreshSummary() {
-  try {
-    const s = await api.get(adm('/summary'), { quiet: true });
-    store.set({ summary: s });
-    if (s.timestamp) store.set({ ts: s.timestamp });
-    return s;
-  } catch (e) {
-    return null;
-  }
-}
-
 let pollTimer = null;
 function startPolling() {
   if (pollTimer) return;

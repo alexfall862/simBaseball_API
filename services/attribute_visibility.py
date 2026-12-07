@@ -62,7 +62,8 @@ _GRADE_TO_SCORE = {
 
 from services.ovr_core import POS_CODE_TO_RATING as _POS_CODE_TO_RATING  # noqa: E402
 
-# Actions that grant precise attribute visibility (carryover-eligible)
+# Actions that grant precise attribute visibility (carry across contexts
+# within a league year; see SEASON_SCOPED_ACTIONS)
 _PRECISE_ATTR_ACTIONS = frozenset({
     "draft_attrs_precise",
     "pro_attrs_precise",
@@ -80,6 +81,42 @@ _PRECISE_POT_ACTIONS = frozenset({
 _FUZZED_NUMERIC_ACTIONS = frozenset({
     "draft_attrs_fuzzed",
 })
+
+# Attribute unlocks last one league year. End Season progresses every player
+# and moves the calendar to the next league year in the same step, so an
+# attribute read bought in an earlier league year describes ratings that no
+# longer exist: it stops counting and the player is fuzzy again until the org
+# scouts him again. Potential unlocks (and the HS report that gates them) are
+# permanent, because potentials do not change.
+SEASON_SCOPED_ACTIONS = frozenset({
+    "draft_attrs_fuzzed",
+    "draft_attrs_precise",
+    "pro_attrs_precise",
+})
+
+
+def action_in_force(action_type, action_league_year_id, current_league_year_id):
+    """True if an unlock still applies in the current league year."""
+    if action_type not in SEASON_SCOPED_ACTIONS or current_league_year_id is None:
+        return True
+    return action_league_year_id is not None and int(action_league_year_id) == int(current_league_year_id)
+
+
+def current_league_year_id(conn):
+    """The league year in force (league_state, else timestamp_state.season)."""
+    row = conn.execute(text(
+        "SELECT current_league_year_id FROM league_state LIMIT 1"
+    )).first()
+    if row and row[0] is not None:
+        return int(row[0])
+    row = conn.execute(text(
+        "SELECT id FROM league_years WHERE league_year = "
+        "(SELECT season FROM timestamp_state WHERE id = 1)"
+    )).first()
+    if row:
+        return int(row[0])
+    log.warning("current_league_year_id: could not resolve; attribute unlocks will not expire")
+    return None
 
 # Level 5 key for draft prospect 20-80 conversion
 DRAFT_DISPLAY_LEVEL = "a"  # Single-A (string key for distribution config)
@@ -232,7 +269,9 @@ def determine_player_context(viewing_org_id, holding_org_id, player_level):
 
 def _load_scouting_actions_batch(conn, org_id, player_ids):
     """
-    Load all scouting actions for (org_id, player_ids) in a single query.
+    Load the scouting actions in force for (org_id, player_ids) in a single
+    query. Attribute unlocks from an earlier league year are dropped (see
+    SEASON_SCOPED_ACTIONS).
 
     Returns: {player_id: set(action_type, ...), ...}
     """
@@ -247,28 +286,35 @@ def _load_scouting_actions_batch(conn, org_id, player_ids):
 
     rows = conn.execute(
         text(
-            f"SELECT player_id, action_type FROM scouting_actions "
+            f"SELECT player_id, action_type, league_year_id FROM scouting_actions "
             f"WHERE org_id = :org_id AND player_id IN ({placeholders})"
         ),
         params,
     ).all()
 
+    lyid = current_league_year_id(conn)
     result = {}
-    for pid, atype in rows:
-        result.setdefault(pid, set()).add(atype)
+    for pid, atype, a_lyid in rows:
+        if action_in_force(atype, a_lyid, lyid):
+            result.setdefault(pid, set()).add(atype)
     return result
 
 
-def _load_scouting_actions_single(conn, org_id, player_id):
-    """Load scouting actions for a single (org, player) pair."""
+def _load_scouting_actions_single(conn, org_id, player_id, league_year_id=None):
+    """
+    Load the scouting actions in force for one (org, player) pair.
+    Attribute unlocks from an earlier league year are dropped (see
+    SEASON_SCOPED_ACTIONS). league_year_id defaults to the current one.
+    """
     rows = conn.execute(
         text("""
-            SELECT action_type FROM scouting_actions
+            SELECT action_type, league_year_id FROM scouting_actions
             WHERE org_id = :org_id AND player_id = :pid
         """),
         {"org_id": org_id, "pid": player_id},
     ).all()
-    return {r[0] for r in rows}
+    lyid = league_year_id if league_year_id is not None else current_league_year_id(conn)
+    return {r[0] for r in rows if action_in_force(r[0], r[1], lyid)}
 
 
 # ---------------------------------------------------------------------------
