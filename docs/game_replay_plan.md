@@ -1,0 +1,374 @@
+# Visual Game Replay: Plan
+
+Status: **PLAN, agreed 2026-12-06. Nothing built yet.**
+
+Goal: let users watch simulated baseball games, in the way the volleyball sim
+(`H:\volleyball\volleyball`) lets users watch rallies: a browser viewer, a
+whole-game mode, a highlight reel, and MP4 clips for Discord.
+
+Related docs: [play_by_play_schema.md](play_by_play_schema.md) (raw and v2
+play-by-play), the engine's own `PLAY_BY_PLAY_SCHEMA.md` in
+`D:\BBall\BaseballGameV5\BaseballGameV5`.
+
+---
+
+## 1. The idea in one page
+
+The volleyball engine simulates in space, so its replays are recordings of
+coordinates the engine computed. The baseball engine does not. A ball in play
+is a contact type, one of 7 directions, a depth zone and a targeted fielder,
+resolved by probability tables and a scalar timing model. There are no x/y
+positions, and a pitch is only "Inside" or "Outside" the zone.
+
+So baseball replays are **dramatized**: a deterministic step turns each
+recorded play into player tracks and ball flights that agree with the recorded
+outcome. We are not adding a physics engine. The engine's categories and
+timings are the guide; everything spatial is reconstructed.
+
+Everything downstream of that step copies the volleyball design: a view
+payload holding finished tracks, a renderer that only interpolates, the same
+renderer used in the browser and for MP4s.
+
+### Principles
+
+1. **The engine's outcomes never change.** Engine edits only add output. See
+   section 4 for the rule that enforces this.
+2. **The record is the truth.** A replay never shows anything that contradicts
+   the play-by-play: who fielded it, who was out, where runners ended up.
+3. **The renderer never computes.** It draws tracks it is given. The browser
+   and the MP4 encoder therefore cannot disagree.
+4. **Same input, same replay.** All invented detail (pitch location, velocity
+   noise, landing spot within a zone) comes from a seed derived from the game
+   and action ids.
+5. **Raw ratings never leave the API.** Display stats are derived server-side.
+
+---
+
+## 2. Decisions made
+
+| Topic | Decision |
+|---|---|
+| Unit of replay | The pitcher/batter **matchup** (plate appearance). It holds an ordered stream of pitches, pickoffs and steal attempts, then the ball in play if there is one. |
+| Views | Two. **Plate view**: strike zone, count, outs, base diamond, each pitch arriving. **Field view**: overhead field for balls in play. Steals and pickoffs also cut to the field view. |
+| Edge cases | A half-inning ended by a pickoff or caught stealing is a matchup with no plate result. Intentional walks and wild pitches get a small plate-view treatment. |
+| Pitch location | Keep the engine's `final_location`. The exact spot is invented from a seed, biased by pitch type and handedness. |
+| Display stats | Derived for flavour: pitch velocity (falls with fatigue), exit velocity, distance, sprint time, throw speed. Shown in the viewer and clips only. Not aggregated, no leaderboards. |
+| Fog-of-war | Accepted. Working ratings out from watching games is scouting. No special handling at any level. |
+| Runner identity on steals/pickoffs | Exact, from the engine, not inferred. |
+| Playback modes | Jump to a matchup from the play-by-play feed; whole game; per-game highlight reel (scoring plays, strong defensive plays, high-leverage pitching). |
+| Levels and retention | Unchanged: MLB only, current season, pruned by the season archive. College may be switched on later (section 11). |
+| Look | Faces, poses and a broadcast score bug from the first version, matching volleyball. |
+| Field | One standard field for every team. |
+| Choreography | Written in **Python, in this API**. Tracks are generated on request and cached, never stored. |
+| Renderer and clips | TypeScript, in a `viewer/` folder in this repo, with a small Node service deployed beside the API. |
+| Storage | Play-by-play is compressed on write. Existing rows are backfilled. |
+| Jersey numbers | Generated, stored, and choosable by the organisation's user (section 9). |
+| Logos | A `logo_url` on each team, seeded from the interface's logo map (section 10). |
+| Engine edits | Made directly in `D:\BBall\BaseballGameV5`, output-only. |
+
+---
+
+## 3. Architecture
+
+```text
+Engine (Python)            adds output-only fields to each play-by-play action
+   |
+API ingestion              keeps the fields the viewer needs, compresses, stores
+   |
+API view builder           matchup manifest, display stats, plate + field choreography
+   |                       -> view payload (finished tracks, teams, options)
+   +--> Browser            vendored renderer bundle draws the payload on a canvas
+   +--> Node clip service  same renderer, node canvas + ffmpeg -> MP4 -> Discord
+```
+
+Only the Python API reads the database. The Node service asks the API for view
+payloads.
+
+### What is reused from volleyball
+
+| Volleyball piece | Use here |
+|---|---|
+| Replay shape (player keyframes, parabolic ball segments, anchors) | Adopted nearly as is |
+| `interpolate.ts` | Ported |
+| Clip timeline (hold on the result, slow-motion repeat) | Ported |
+| Faces, score bug, fonts, team colours | Same approach; baseball already generates facesjs 4.3.3 faces in `services/face_generator.py` and teams have `color_one/two/three` |
+| Vendored bundle + reference frames handed to the interface | Same process |
+| `@napi-rs/canvas` + ffmpeg rendering, sound | Same approach in the Node service |
+| Court drawing, poses | New (field, plate scene, baseball poses) |
+
+---
+
+## 4. Engine changes (output-only)
+
+### The rule
+
+The engine uses one global seeded random generator. Any added random draw
+shifts every later outcome in that game. Therefore:
+
+- New fields are computed only from values the engine already holds.
+- No new calls to `random` anywhere, including inside diagnostics.
+- All jitter is done by the API with its own seed.
+- **Check:** run a fixed set of seeded games before and after each engine
+  change and require identical box scores and play-by-play outcomes.
+
+Note: the existing timing diagnostics block in `defense.py` draws a runner
+variance value when enabled, so it is not neutral today. The new timing output
+must not copy that.
+
+### Additions (existing keys stay untouched)
+
+All additions are new keys, so the API's current parsers keep working.
+
+1. **`Play_Events`** on every ball in play, steal and pickoff: an ordered list
+   of structured steps replacing the English strings in `Defensive Actions`.
+   Each step: sequence, type (`fielded`, `catch`, `throw`, `receive`, `tag`,
+   `force`, `out`, `safe`, `error`, `hold`), fielder id and position, target
+   base, runner id, and the time in seconds from contact where the engine
+   knows it.
+2. **Timings on every ball in play**, not only the hit path: ball travel,
+   reaction, reach, retrieval, each throw time, and each runner's time to the
+   base they were heading for.
+3. **Runner movement per action:** for each runner, the base before and after,
+   and whether they were out. This covers steals, pickoffs, wild pitches and
+   tag-ups exactly.
+4. **`Viz` block per action:** `final_location`, batter and pitcher
+   handedness, effective throw power, effective batter power, batter speed.
+   These exist today inside `Interaction_Data`, which the API strips.
+
+### To confirm while doing this
+
+- How an intentional walk is recorded (it has no pitch).
+- How a wild pitch or passed ball records runner movement.
+- The full list of `Defensive Outcome` values (still open in
+  play_by_play_schema.md section 5).
+
+---
+
+## 5. Storage: compression
+
+Measured on the engine's sample game (219 actions):
+
+| Per game | Plain JSON | zlib |
+|---|---|---|
+| Stored today | 341 KB | 8.5 KB |
+| With the new fields | 396 KB | 13 KB |
+
+Timing for one game: compress 2.8 ms, decompress 0.6 ms, JSON parse 3.4 ms.
+The parse already happens on every read today, so the added read cost is the
+0.6 ms, and the database returns about 30 times less data.
+
+### Implementation
+
+- **Column:** add `play_by_play_z MEDIUMBLOB` to `game_results`.
+- **Codec:** `services/pbp_codec.py` with `encode(actions) -> bytes` (JSON,
+  zlib, short version header) and `load_pbp(row) -> list`, which reads
+  whichever column is populated.
+- **Write:** `_prepare_result_json` in `services/game_payload.py` writes the
+  blob and leaves `play_by_play_json` NULL.
+- **Read:** the read sites in `games/__init__.py`, `services/analytics.py`
+  and `services/game_export.py` select both columns and call `load_pbp`.
+- **Filters and archive:** `IS NOT NULL` checks and the NULL-out statements in
+  `services/season_archive.py` cover both columns.
+- **Backfill:** a batched script compresses existing rows. Season 1 is already
+  archived, so this is the retained MLB playoff games.
+- **Ingestion keeps more:** stop stripping `Pre_R1/R2/R3`, `Timing_Diagnostics`
+  and `Catch Probability`; keep the new `Play_Events` and `Viz`. Still strip
+  `Interaction_Data` and `At_Bat_Modifiers`.
+- **Export allowlist:** `services/pbp_normalize.py` keeps blocking ratings. The
+  effective ratings in `Viz` are read only by the view builder and never
+  exported.
+- **Tests:** round-trip, legacy text row, archive behaviour.
+
+Cost: SQL can no longer look inside the play-by-play. Nothing does today.
+
+---
+
+## 6. View builder (Python)
+
+### Manifest
+
+`GET /games/<id>/replay-manifest`: the game's matchups in order, built on the
+existing `group_at_bats` in `services/pbp_normalize.py`. Each entry: sequence,
+inning and half, batter, pitcher, result, score after, and highlight tags and
+score.
+
+### View
+
+`GET /games/<id>/replay/<matchup_seq>/view`: everything the renderer needs,
+in the same spirit as volleyball's `/replay/:Set/:Rally/view`:
+
+```text
+{ viewVersion,
+  game, matchup,                       ids and context
+  teams:   [home, away] each { id, name, abbrev, colors, logoUrl },
+  people:  batter, pitcher, fielders, runners each { id, name, jersey, face },
+  beats:   ordered list, one per action:
+           { kind: pitch | pickoff | steal | intentional_walk | in_play,
+             scene: plate | field,
+             count/outs/bases before and after,
+             display: { velocityMph, pitchType, exitVelocityMph, distanceFt, ... },
+             tracks: { players: keyframes, ball: segments, anchors } },
+  options: score bug, caption, outcome call,
+  playback: { width, height, fps, speeds, holds } }
+```
+
+Responses are cached. Tracks are regenerated when `viewVersion` changes.
+
+### Display stats
+
+One module, `services/replay_display.py`, converts effective ratings to
+display numbers with seeded per-event noise. Constraints:
+
+- Velocity uses the engine's effective throw power, so it falls as the pitcher
+  tires, and depends on pitch type.
+- Exit velocity and distance must agree with the recorded depth zone. A home
+  run clears the fence; a `shallow_of` fly does not travel 400 feet.
+- Sprint and throw times come from the engine's own timings where emitted.
+
+### Plate choreographer
+
+Per pitch: release, flight to a seeded location consistent with
+`final_location` and the call (a framed strike sits just off the edge), break
+shape by pitch type, and the batter's take, swing, miss or foul.
+
+### Field choreographer
+
+Per field beat:
+
+1. Map direction and depth zone to a landing point on the standard field, with
+   seeded spread inside the zone.
+2. Start fielders at standard positions; start runners on their recorded bases.
+3. Build the ball's flight from contact type, air or ground, and travel time.
+4. Walk the engine's `Play_Events`: route the fielder to the ball, then each
+   throw as a ball segment to the covering fielder at the recorded base.
+5. Move each runner along the basepaths to their recorded end state.
+6. Fit timing to the outcome. Where the engine gives times, use them. Where
+   the engine decided out or safe by probability, adjust the visual timing so
+   the picture agrees with the call.
+
+Covered cases: fly outs, ground outs, hits by base count, errors, double and
+triple plays, tag-ups and sacrifice flies, home runs, steals, caught stealing,
+pickoffs, wild pitches.
+
+---
+
+## 7. Renderer and Node service (`viewer/`)
+
+```text
+viewer/
+  packages/field-view/   drawing: plate scene, field scene, score bug, faces, poses
+  packages/replay/       interpolation and clip timeline (ported from volleyball)
+  packages/clips/        node canvas + ffmpeg MP4 encoder, sound
+  service/               small Node HTTP service: render a matchup or a reel
+  handoff/               built browser bundle, types, fonts, reference frames
+```
+
+- Fixed 960 x 540 drawing size, scaled with CSS, as in volleyball.
+- Every frame is drawable on its own, so scrubbing works in any order.
+- Reference frames and a browser comparison page guard against drift between
+  the server render and the interface.
+- The interface (`simsn-interface-v2`) vendors the bundle; it does not redraw
+  anything itself.
+
+---
+
+## 8. Playback modes and highlights
+
+- **Matchup:** deep link from the play-by-play feed; play, pause, scrub, speed,
+  step to next pitch.
+- **Whole game:** matchups chained with quick cuts and inning cards.
+- **Highlight reel:** the manifest filtered and ranked.
+
+Highlight scoring, all from recorded data:
+
+| Kind | Source |
+|---|---|
+| Scoring plays | Runs scored on the action |
+| Defensive plays | Low `Catch Probability` that became an out; double and triple plays; outfield assists |
+| Leverage | A static win-expectancy table keyed by inning, half, outs, bases and score margin; the swing in win expectancy across the matchup |
+
+The win-expectancy table is new. Nothing in the engine or API has one.
+
+---
+
+## 9. Jersey numbers
+
+- Two columns on players: `jersey_number` (the number worn, visible) and
+  `preferred_jersey_number` (hidden from users, nullable).
+- At generation, a share of players get a preferred number (share is tunable);
+  the rest have none.
+- **Every roster move assigns a number automatically**: signing, trade,
+  promotion, demotion, draft, waiver claim. If the player has a preferred
+  number and it is free on the new team, they take it. Otherwise they get a
+  random free number.
+- Unique within a team at that level.
+- The organisation's user can change a player's worn number to any free one.
+  The hidden preference is not changed by that.
+- One-off script assigns numbers to all existing players.
+
+---
+
+## 10. Logos
+
+- Add `logo_url` to `teams`.
+- Seed once from `BaseballLogos` (pro) and `CBLLogos` (college) in
+  `D:\simsn-interface-v2\src\_constants\logos.tsx`, matching on team
+  abbreviation. The script reports abbreviations that do not match.
+- URLs point at the existing CDN (`https://calebrose.io/simfba-logo-cdn`).
+  This is how volleyball handles team logos: a URL on the team row.
+- One league logo file is kept locally and used when a team logo fails to
+  load.
+
+---
+
+## 11. College (optional, later)
+
+Switching college play-by-play on is a level check at ingestion.
+
+| In-season peak | Games | Plain JSON | Compressed |
+|---|---|---|---|
+| MLB (162 games, 30 teams) | ~2,430 | ~0.95 GB | ~32 MB |
+| College (310 orgs x 50 games, before postseason) | ~7,750 | ~3.1 GB | ~100 MB |
+
+With compression in place college costs about 100 MB in season and returns to
+zero at archive. The engine already returns play-by-play for every level, so
+there is no engine cost.
+
+---
+
+## 12. Phases
+
+Each phase is usable on its own.
+
+| # | Phase | Delivers | Depends on |
+|---|---|---|---|
+| 0 | Groundwork | Compression and backfill; ingestion keeps the needed fields; `logo_url`; jersey numbers | none |
+| 1 | Engine output | `Play_Events`, timings, runner movement, `Viz`; seeded before/after check | none |
+| 2 | Manifest and plate view data | Manifest endpoint, display stats, plate choreographer, view endpoint | 0, 1 |
+| 3 | Field view data | Field choreographer for all covered cases | 1, 2 |
+| 4 | Renderer | Plate scene, field scene, score bug, faces, poses; reference frames; interface bundle | 2 (plate), 3 (field) |
+| 5 | Modes and highlights | Whole game, highlight scoring and reel | 4 |
+| 6 | Clips | Node service, MP4, Discord posting | 4 |
+| 7 | College | Level switch | 0 |
+
+Phases 0 and 1 can run in parallel. The renderer's plate scene can start as
+soon as phase 2 produces a payload.
+
+---
+
+## 13. Risks
+
+- **The picture will expose engine shortcuts.** Throw distances are a fixed
+  table per position, ball travel has only a few distinct values, and outs are
+  decided by probability before timing. The field choreographer must fit the
+  picture to the outcome, and some plays will look closer or less close than
+  the engine's numbers imply.
+- **The engine's `pbp_sample.json` is not representative.** It was generated
+  with an empty defensive alignment, so the pitcher fields nearly everything.
+  Development needs games simulated with the real alignment tables.
+- **Display stats become quotable.** They are flavour only and are not stored,
+  so a formula change alters what an old game shows. `viewVersion` records
+  which formula produced a view.
+- **Old games have no new fields.** Games ingested before phase 1 lack
+  `Play_Events` and `Viz`; the retained season 1 playoff games will not be
+  replayable unless a fallback choreography from the old strings is written.
