@@ -635,8 +635,30 @@ play-by-play row.
   fallback has not been run against real line rows: the rehearsal copy holds
   none.
 - College views carry the college league logo.
-- The bulk play-by-play export (`/games/export/play-by-play`) still filters to
-  MLB.
+- **College is treated as MLB is** for play-by-play and highlights (owner's
+  decision, 2026-12-06; the minors stay off, there is no demand):
+  - The bulk export (`/games/export/play-by-play`) covers both, with an
+    optional `league_level=9` or `3`.
+  - The season archive clears regular-season play-by-play for both and keeps
+    postseason games for both. The minors (levels 4-8) are cleared entirely.
+    Before this, college was cleared with the minors.
+  - The one internal difference: college stores the lean record, so the
+    engine's two diagnostic blocks are not kept for college games.
+
+### In the interface (`D:\simsn-interface-v2`, uncommitted)
+
+- `src/_vendor/simbb-field-view/` (bundle and types) and
+  `public/simbb/fonts/`.
+- `src/components/Schedule/BaseballSchedule/BaseballGameReplay.tsx`: the
+  handoff component restyled with the design-system buttons, with an
+  `actionId` prop that starts the full game at a play-by-play at-bat.
+- `BaseballBoxScoreModal.tsx`: a **Replay** tab, and a **Watch** link on each
+  row of the Play-by-Play tab.
+- `TechDocs/baseball/replay-viewer.md`.
+- Checked: the TypeScript check shows the same 4 errors as before the change
+  (none in these files), and a production build to a scratch folder succeeds
+  with the viewer in its own lazily loaded chunk (348 KB). Not run in the
+  signed-in app.
 
 ### Phase 5: whole-game playback and highlight reels
 

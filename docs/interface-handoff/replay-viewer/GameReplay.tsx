@@ -51,15 +51,18 @@ export interface GameReplayProps {
   gameId: number;
   /** What to play first. Default: the highlight reel. */
   mode?: ReplayMode;
-  /** Start at this matchup number (from the manifest), e.g. from a play-by-play row. Switches to the full game. */
+  /** Start at this matchup number (from the manifest). Switches to the full game. */
   matchup?: number;
+  /** Start at the matchup holding this engine action id: pass a v2 play-by-play at-bat's `seq`. Switches to the full game. */
+  actionId?: number;
   autoPlay?: boolean;
 }
 
 export function GameReplay(props: GameReplayProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<GamePlayer | null>(null);
-  const [mode, setMode] = useState<ReplayMode>(props.matchup ? 'full' : props.mode ?? 'highlights');
+  const startsAtOne = props.matchup != null || props.actionId != null;
+  const [mode, setMode] = useState<ReplayMode>(startsAtOne ? 'full' : props.mode ?? 'highlights');
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
   const [items, setItems] = useState<SequenceItem[]>([]);
   const [index, setIndex] = useState(0);
@@ -79,7 +82,10 @@ export function GameReplay(props: GameReplayProps) {
         : manifest.matchups;
       if (cancelled || !canvasRef.current) return;
       const sequence = lib.gameSequence(entries, manifest.teams, mode);
-      const startAt = props.matchup ? Math.max(0, sequence.findIndex((i) => i.n === props.matchup)) : 0;
+      const wanted = props.matchup ?? (props.actionId != null
+        ? manifest.matchups.find((m) => m.first_action_id <= props.actionId! && props.actionId! <= m.last_action_id)?.n
+        : undefined);
+      const startAt = wanted != null ? Math.max(0, sequence.findIndex((i) => i.n === wanted)) : 0;
       gameRef.current?.destroy();
       gameRef.current = lib.playGame(canvasRef.current, {
         items: sequence,
@@ -109,7 +115,7 @@ export function GameReplay(props: GameReplayProps) {
       gameRef.current?.destroy();
       gameRef.current = null;
     };
-  }, [props.gameId, props.matchup, props.autoPlay, mode]);
+  }, [props.gameId, props.matchup, props.actionId, props.autoPlay, mode]);
 
   const toggle = useCallback(() => {
     const g = gameRef.current;

@@ -2891,10 +2891,12 @@ def export_boxscores_endpoint():
 @games_bp.get("/games/export/play-by-play")
 @require_export_access
 def export_play_by_play_endpoint():
-    """Bulk normalized v2 play-by-play (MLB only — PBP is stored for level 9
-    only). Streams NDJSON, one game per line; incremental via since=<game_id>.
+    """Bulk normalized v2 play-by-play, for the levels that store it: MLB
+    (9) and college (3). Streams NDJSON, one game per line; incremental via
+    since=<game_id>.
 
-    Params: league_year_id, season_week, team_id, since (0),
+    Params: league_level (9 or 3; default both), league_year_id, season_week,
+    team_id, since (0),
     limit (default 500, 0=uncapped), granularity (at_bat default | action),
     include_events (0|1), format (ndjson default | json).
     """
@@ -2912,8 +2914,15 @@ def export_play_by_play_endpoint():
     engine = get_engine()
 
     from services.pbp_codec import load_pbp, present_sql
-    where = ["gr.league_level = 9", present_sql("gr"), "gr.game_id > :since"]
+    league_level = request.args.get("league_level", type=int)
+    if league_level is not None and league_level not in (3, 9):
+        return jsonify(error="invalid_param",
+                       message="league_level must be 9 (MLB) or 3 (college); "
+                               "other levels store no play-by-play"), 400
+    where = ["gr.league_level IN (3, 9)", present_sql("gr"), "gr.game_id > :since"]
     params = {"since": since or 0}
+    if league_level is not None:
+        where.append("gr.league_level = :lvl"); params["lvl"] = league_level
     if season:
         where.append("gr.season = " + season_id_sql("season")); params["season"] = season
     if season_week:

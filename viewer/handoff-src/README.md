@@ -37,7 +37,8 @@ speed, and three modes (highlights, condensed game, full game).
    ```tsx
    <GameReplay gameId={gameId} />                       // opens on the highlight reel
    <GameReplay gameId={gameId} mode="full" />           // the whole game
-   <GameReplay gameId={gameId} matchup={n} />           // start at one matchup, e.g. from a play-by-play row
+   <GameReplay gameId={gameId} matchup={n} />           // start at one matchup, by its manifest number
+   <GameReplay gameId={gameId} actionId={atBat.seq} />  // start at a v2 play-by-play at-bat
    ```
 
 The component reads `baseballUrl` from `src/_constants/urls`. The bundle is

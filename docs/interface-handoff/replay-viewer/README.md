@@ -37,7 +37,8 @@ speed, and three modes (highlights, condensed game, full game).
    ```tsx
    <GameReplay gameId={gameId} />                       // opens on the highlight reel
    <GameReplay gameId={gameId} mode="full" />           // the whole game
-   <GameReplay gameId={gameId} matchup={n} />           // start at one matchup, e.g. from a play-by-play row
+   <GameReplay gameId={gameId} matchup={n} />           // start at one matchup, by its manifest number
+   <GameReplay gameId={gameId} actionId={atBat.seq} />  // start at a v2 play-by-play at-bat
    ```
 
 The component reads `baseballUrl` from `src/_constants/urls`. The bundle is
@@ -148,7 +149,7 @@ pixels differing is a match. A browser and the server antialias the edges of
 text and shapes slightly differently, so the difference image shows thin
 outlines around lettering and nothing else; nothing is in a different place.
 Frames with more text on them differ more. The figures measured when this
-folder was built (1.5% at worst, in chromium 158.0.4370.61) are in
+folder was built (1.5% at worst, in chromium 158.0.8127.108) are in
 `reference/frames.json`.
 
 The reference view has its logo URLs removed, so the page can read the canvas

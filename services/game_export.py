@@ -191,7 +191,7 @@ def _split_home_away(lines: List[dict], home_tid: int, away_tid: int):
 
 
 def _linescore_innings(game_row) -> Optional[List[Dict[str, int]]]:
-    """Per-inning runs from PBP (MLB only). None when no PBP stored."""
+    """Per-inning runs from PBP (MLB and college). None when no PBP stored."""
     try:
         plays = load_pbp(game_row)
     except (ValueError, TypeError):

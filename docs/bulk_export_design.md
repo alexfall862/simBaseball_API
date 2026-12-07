@@ -38,7 +38,7 @@ would force a PBP download even when only box scores are wanted, defeating the t
 | 0 | `GET /games/export/cursor` | just `max_game_id` + counts | all | NEW |
 | 1 | `GET /games/export` | per-game home/away aggregates | all | **built** |
 | 2 | `GET /games/export/boxscores` | per-game structured: lines + subs + fielding + linescore | all | NEW |
-| 3 | `GET /games/export/play-by-play` | normalized v2 per-action | MLB only | NEW |
+| 3 | `GET /games/export/play-by-play` | normalized v2 per-action | MLB and college (`league_level=9` or `3`; default both) | NEW |
 
 ### Shared contract (all tiers)
 - **Incremental watermark:** `since=<game_id>` → returns only `game_id > since`, ordered
@@ -157,7 +157,7 @@ and home/away team — no N+1.
 
 ---
 
-## 4. Tier 3 — `/games/export/play-by-play` (normalized v2, MLB only)
+## 4. Tier 3 — `/games/export/play-by-play` (normalized v2, MLB and college)
 
 Built on `services/pbp_normalize.py` (the Phase-2 module proposed in
 `docs/play_by_play_schema.md`). Per game, the stored `play_by_play_json` is normalized to the

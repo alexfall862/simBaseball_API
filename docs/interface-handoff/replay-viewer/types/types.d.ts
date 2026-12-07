@@ -184,6 +184,9 @@ export interface MatchupSummary {
 /** One matchup in GET /games/<id>/replay-manifest (and in replay-highlights, with `rank`). */
 export interface ManifestEntry {
     n: number;
+    /** The engine action ids this matchup spans. A v2 play-by-play at-bat's `seq` falls inside one matchup's range. */
+    first_action_id: number;
+    last_action_id: number;
     inning: number;
     half: 'top' | 'bottom';
     batter: {

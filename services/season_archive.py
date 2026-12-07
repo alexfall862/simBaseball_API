@@ -123,30 +123,34 @@ def _clean_game_results_json(engine, conn, season_id: int,
                              dry_run: bool) -> Dict[str, Any]:
     """NULL out heavy JSON columns from game_results.
 
-    - Levels 3-8: NULL boxscore_json and play-by-play
-    - Level 9 regular: NULL play-by-play only (keep boxscores)
-    - Level 9 playoff: keep everything
+    - Levels 4-8 (minors): NULL boxscore_json and play-by-play
+    - MLB (9) and college (3), regular season: NULL play-by-play only
+      (MLB keeps its boxscores; college stores none)
+    - MLB and college postseason: keep everything
+
+    College is treated as MLB is: both store play-by-play in season, and both
+    keep their postseason games' replays after the archive.
 
     Play-by-play lives in play_by_play_z (compressed) or, for rows written
     before compression, play_by_play_json; both are cleared.
     """
-    # Count MiLB (levels 3-8)
+    # Count MiLB (levels 4-8)
     milb_count = conn.execute(text("""
         SELECT COUNT(*) FROM game_results gr
         JOIN gamelist gl ON gl.id = gr.game_id
         WHERE gl.season = :sid
-          AND gl.league_level BETWEEN 3 AND 8
+          AND gl.league_level BETWEEN 4 AND 8
           AND (gr.boxscore_json IS NOT NULL
                OR gr.play_by_play_json IS NOT NULL
                OR gr.play_by_play_z IS NOT NULL)
     """), {"sid": season_id}).first()[0]
 
-    # Count MLB regular season PBP
+    # Count MLB and college regular season PBP
     mlb_reg_count = conn.execute(text("""
         SELECT COUNT(*) FROM game_results gr
         JOIN gamelist gl ON gl.id = gr.game_id
         WHERE gl.season = :sid
-          AND gl.league_level = 9
+          AND gl.league_level IN (3, 9)
           AND gr.game_type = 'regular'
           AND (gr.play_by_play_json IS NOT NULL
                OR gr.play_by_play_z IS NOT NULL)
@@ -156,7 +160,7 @@ def _clean_game_results_json(engine, conn, season_id: int,
     mlb_reg_updated = 0
 
     if not dry_run:
-        # NULL both columns for levels 3-8
+        # NULL both columns for levels 4-8
         r = conn.execute(text("""
             UPDATE game_results gr
             JOIN gamelist gl ON gl.id = gr.game_id
@@ -164,24 +168,25 @@ def _clean_game_results_json(engine, conn, season_id: int,
                 gr.play_by_play_json = NULL,
                 gr.play_by_play_z = NULL
             WHERE gl.season = :sid
-              AND gl.league_level BETWEEN 3 AND 8
+              AND gl.league_level BETWEEN 4 AND 8
         """), {"sid": season_id})
         milb_updated = r.rowcount
 
-        # NULL PBP only for MLB regular season
+        # NULL PBP only for the MLB and college regular season
         r = conn.execute(text("""
             UPDATE game_results gr
             JOIN gamelist gl ON gl.id = gr.game_id
             SET gr.play_by_play_json = NULL,
                 gr.play_by_play_z = NULL
             WHERE gl.season = :sid
-              AND gl.league_level = 9
+              AND gl.league_level IN (3, 9)
               AND gr.game_type = 'regular'
         """), {"sid": season_id})
         mlb_reg_updated = r.rowcount
 
     return {
         "milb_json_nulled": {"counted": milb_count, "updated": milb_updated},
+        # Key kept for callers; the count now covers MLB and college.
         "mlb_regular_pbp_nulled": {"counted": mlb_reg_count,
                                    "updated": mlb_reg_updated},
     }

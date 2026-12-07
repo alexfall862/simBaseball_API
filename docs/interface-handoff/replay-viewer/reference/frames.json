@@ -40,7 +40,7 @@
     }
   ],
   "browserComparison": {
-    "browser": "chromium 158.0.4370.61",
+    "browser": "chromium 158.0.8127.108",
     "date": "2026-12-07",
     "worstDifferingPercent": 1.473,
     "frames": [
