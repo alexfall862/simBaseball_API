@@ -1,1 +1,10 @@
 .env
+.git
+test_env
+**/__pycache__
+viewer/node_modules
+viewer/dist
+viewer/.handoff-check
+viewer/reference/assets
+viewer/reference/frames
+viewer/reference/browser

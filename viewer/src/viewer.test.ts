@@ -257,3 +257,21 @@ test('every matchup of the reference game draws in every mode', () => {
     }
   }
 });
+
+test('a ball in play with no field tracks ends on a result card', () => {
+  // As a game stored before the engine recorded fielding would arrive.
+  const v = JSON.parse(JSON.stringify(view('double'))) as MatchupView;
+  const last = v.beats.length - 1;
+  v.beats[last]!.field_tracks = null;
+  const tl = matchupTimeline(v);
+  const phases = tl.segments.filter((s) => s.beat === last && s.phase !== 'intro').map((s) => s.phase);
+  assert.deepEqual(phases, ['set', 'flight', 'call', 'card']);
+  const card = tl.segments[tl.segments.length - 1]!;
+  assert.ok(card.endMs - card.startMs >= 1500);
+  // The score bug shows the finished play, and the card draws.
+  const state = gameStateAt(v, momentAt(v, tl, card.startMs + 10)!);
+  assert.deepEqual(state.bases, v.beats[last]!.bases_after);
+  const p = prepare(v, tl);
+  const ctx = createCanvas(p.width, p.height).getContext('2d') as unknown as Ctx2D;
+  drawFrame(ctx, p, card.startMs + 200);
+});

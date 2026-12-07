@@ -1,0 +1,54 @@
+# Production stack for Coolify (docs/discord_and_clips.md).
+#   api    the Flask API (this repository's Dockerfile). Public: one domain, port 8080.
+#   clips  the clip service (viewer/Dockerfile): renders MP4 clips for the API to post to
+#          Discord. Internal only: no domain.
+#
+# Environment variables: every variable on the resource's Environment Variables page in
+# Coolify reaches BOTH containers through env_file (Coolify writes them to .env beside
+# this file). Nothing needs listing here except what wires the two services together.
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # The clip service, by its name on this stack's network.
+      - CLIP_SERVICE_URL=http://clips:4100
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+os.getenv('PORT','8080')+'/healthz', timeout=4).status==200 else 1)\""]
+      interval: 15s
+      timeout: 6s
+      retries: 10
+      start_period: 40s
+    networks:
+      - default
+      - coolify
+  clips:
+    build:
+      context: ./viewer
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PORT=4100
+      # The API, by its name on this stack's network. The clip service fetches each
+      # matchup's view from it.
+      - API_BASE_URL=http://api:8080
+    volumes:
+      # Team and league logos fetched once and kept between renders and deploys.
+      - clip-assets:/app/reference/assets
+    networks:
+      - default
+volumes:
+  clip-assets:
+networks:
+  # Coolify's shared network: the database resource and the game engine are reached over it
+  # by their internal host names. If they show another network in Coolify, name it here.
+  coolify:
+    external: true

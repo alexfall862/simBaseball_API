@@ -747,3 +747,55 @@ need another look.
    now found by where he started (`defense.py`). After the fix: 0 of 1,644,
    and scoring on the test matchup is unchanged (11.07 runs a game against
    11.10).
+
+### Phase 6: clips and Discord (built 2026-12-06, not yet deployed)
+
+Operator's guide: `docs/discord_and_clips.md` (environment variables, the bot, the one-time
+move of the Coolify resource to Docker Compose).
+
+- **Clip service** (`viewer/service/`, image from `viewer/Dockerfile`, 605 MB): `POST /clips`
+  takes a list of matchups (`game_id` + `n`, or an inline view), fetches each view from the
+  API, draws it with the same renderer the interface uses and pipes frames to ffmpeg. Silent
+  H.264 MP4. Measured in the container: a trimmed home run is about 9 s and 150 KB; four
+  plays 33 s, 470 KB, rendered in under 6 s.
+- **API side**: `services/clip_client.py`, `services/discord_client.py` (REST only, modes
+  off / dry_run / live), `services/discord_posts.py` (`post_home_runs`, `post_weekly_reel`,
+  the `discord_posts` idempotency table, created on first use), scheduler jobs
+  `discord_home_runs` and `discord_weekly_reel`.
+- **What is posted**: after a subweek, the best home runs (up to 10, 80 s) per league; after
+  a week, the plays of the week (10 plays, at most two from one game, 120 s). MLB and college
+  go to separate channels. Each line links to `/mlb/game/<id>/replay/<n>` or
+  `/collegebaseball/game/<id>/replay/<n>` when `PUBLIC_SITE_URL` is set.
+- **Interface**: the box score modal is replaced by a routed page (`BaseballGamePage.tsx`,
+  routes `/mlb/game/:gameId[/plays|/replay[/:matchup]]` and the same under
+  `/collegebaseball/game/`), so those links land on the play.
+- **Old games**: a ball in play with no fielding data (anything simulated before the phase 1
+  engine output) shows a result card instead of the field.
+- **Verified**: both images build; the clip container renders on Linux; a dry run against the
+  rehearsal database selected, rendered and logged all four posts (MLB and college, home runs
+  and reel) with nothing recorded. **Not verified**: a live post (no token configured yet),
+  the Compose stack on Coolify, the routed page inside the signed-in interface.
+
+### News cards and admin routing (built 2026-12-06, not yet deployed)
+
+The user approved the card look and asked for slump cards and for routing to live in the
+admin panel instead of `DISCORD_CHANNELS`. Built:
+
+- **Cards**: `viewer/service/cards.ts` (drawn by the clip service, `POST /cards`), data and
+  rules in `services/discord_cards.py`. Hitters and pitchers of the week, slumping hitters and
+  rough weeks on the mound, hot and cold teams, MLB standings with playoff odds, signing cards
+  and a round-up, commitment cards (4 and 5 stars by default) and a commitments-this-week
+  round-up, class rankings by each school's best five. The rules are listed in
+  `docs/discord_and_clips.md`.
+- **Routing and settings**: `services/discord_config.py` (tables `discord_routes`,
+  `discord_settings`, `discord_posts`, created on first use), `admin/routes_discord.py`, admin
+  area Discord (`admin/static/admin/js/features/discord/`). Fourteen messages, each with its own
+  on/off and channel or thread; mode and thresholds are settings. `DISCORD_CHANNELS` is gone.
+- **One job**, `discord_post`, replaces the two earlier ones: it posts whatever is due.
+- **Verified** on the rehearsal database in dry-run mode: every message selected, drew and
+  logged (34 images), with synthetic box-score lines inserted and rolled back because that
+  copy has none; the admin page loaded, saved settings and ran a post in headless Chrome; the
+  bot token was accepted by Discord. **Not verified**: a live post. The bot is not yet in any
+  server, so no channel could be chosen.
+- Samples from that run are in `docs/images/card_concepts/` (the weekly stat lines in them are
+  synthetic).

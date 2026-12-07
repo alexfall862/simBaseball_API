@@ -30,6 +30,13 @@ export const AREAS = [
     ],
   },
   {
+    id: 'discord', title: 'Discord', icon: '✉',
+    tabs: [
+      { id: 'routing', title: 'Bot & Routing', load: () => import('./discord/routing.js') },
+      { id: 'posts', title: 'Post Log', load: () => import('./discord/posts.js') },
+    ],
+  },
+  {
     id: 'timeline', title: 'Timeline', icon: '▤',
     tabs: [
       { id: 'view', title: 'Timeline', load: () => import('./timeline/view.js') },

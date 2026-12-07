@@ -51,6 +51,12 @@ export interface TimelineOptions {
   cardMs: number;
   /** Field plays run this many times faster than the engine's own clock. */
   fieldRate: number;
+  /**
+   * Cut a field play this long after the ball's last flight ends, instead of
+   * running it to its end. Null plays it whole. A home-run compilation uses
+   * it to leave once the ball is gone and not sit through every trot.
+   */
+  fieldTailMs: number | null;
   /** Start at this beat, skipping the ones before it (their pitches still show on the zone). */
   startBeat: number;
   /** The intro card's text. Null uses "Batter vs Pitcher" and the inning. */
@@ -68,6 +74,7 @@ export const DEFAULT_TIMELINE: TimelineOptions = {
   fieldHoldMs: 900,
   cardMs: 1100,
   fieldRate: 1.5,
+  fieldTailMs: null,
   startBeat: 0,
   introCard: null,
   outroCard: null,
@@ -90,6 +97,12 @@ export function matchupTimeline(view: MatchupView, options: Partial<TimelineOpti
   };
 
   const startBeat = Math.max(0, Math.min(o.startBeat, view.beats.length - 1));
+  /** How much of a field play is shown, in the play's own (engine) time. */
+  const fieldMs = (tracks: { duration_ms: number; ball: Array<{ to_ms: number }> }): number => {
+    if (o.fieldTailMs == null || tracks.ball.length === 0) return tracks.duration_ms;
+    const ballDone = Math.max(...tracks.ball.map((s) => s.to_ms));
+    return Math.min(tracks.duration_ms, ballDone + o.fieldTailMs);
+  };
   add('intro', startBeat, o.introMs);
   view.beats.forEach((beat, i) => {
     if (i < startBeat) return;
@@ -99,11 +112,15 @@ export function matchupTimeline(view: MatchupView, options: Partial<TimelineOpti
       // A ball put in play cuts to the field quickly.
       add('call', i, beat.field_tracks ? Math.round(o.callMs * 0.45) : o.callMs);
       if (beat.field_tracks) {
-        add('field', i, Math.round(beat.field_tracks.duration_ms / o.fieldRate));
+        add('field', i, Math.round(fieldMs(beat.field_tracks) / o.fieldRate));
         add('field_hold', i, o.fieldHoldMs);
+      } else if (beat.in_play) {
+        // A ball in play with nothing to animate it from (a game stored
+        // before the engine recorded fielding): say what happened on a card.
+        add('card', i, o.cardMs + 500);
       }
     } else if ((beat.kind === 'steal' || beat.kind === 'pickoff') && beat.field_tracks) {
-      add('field', i, Math.round(beat.field_tracks.duration_ms / o.fieldRate));
+      add('field', i, Math.round(fieldMs(beat.field_tracks) / o.fieldRate));
       add('field_hold', i, o.fieldHoldMs);
     } else {
       add('card', i, o.cardMs);

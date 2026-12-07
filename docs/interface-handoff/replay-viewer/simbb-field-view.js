@@ -1207,6 +1207,8 @@ function matchupTimeline(view, options = {}) {
       if (beat.field_tracks) {
         add("field", i, Math.round(beat.field_tracks.duration_ms / o.fieldRate));
         add("field_hold", i, o.fieldHoldMs);
+      } else if (beat.in_play) {
+        add("card", i, o.cardMs + 500);
       }
     } else if ((beat.kind === "steal" || beat.kind === "pickoff") && beat.field_tracks) {
       add("field", i, Math.round(beat.field_tracks.duration_ms / o.fieldRate));
@@ -1300,7 +1302,16 @@ function drawFrame(ctx, p, tMs) {
     const card = timeline.options.outroCard;
     drawCard(ctx, view, cast, card.title, card.subtitle, width, height);
   } else if (phase === "card") {
-    drawCard(ctx, view, cast, m.beat.text || "Play", matchupTitle(view).title, width, height);
+    const inPlay = m.beat.in_play;
+    if (inPlay) {
+      const name = inPlay.text ?? (inPlay.result ?? "In play").replace(/_/g, " ");
+      const bits = [matchupTitle(view).title.split(" vs ")[0] ?? ""];
+      if (inPlay.display.exit_velocity_mph != null) bits.push(`${inPlay.display.exit_velocity_mph.toFixed(1)} mph`);
+      if (inPlay.display.distance_ft != null && inPlay.display.trajectory === "air") bits.push(`${Math.round(inPlay.display.distance_ft)} ft`);
+      drawCard(ctx, view, cast, name, bits.filter(Boolean).join("  \xB7  "), width, height);
+    } else {
+      drawCard(ctx, view, cast, m.beat.text || "Play", matchupTitle(view).title, width, height);
+    }
   } else if (phase === "field" || phase === "field_hold") {
     const tracks = m.beat.field_tracks;
     const playMs = phase === "field" ? Math.min(m.localMs * timeline.options.fieldRate, tracks.duration_ms) : tracks.duration_ms;

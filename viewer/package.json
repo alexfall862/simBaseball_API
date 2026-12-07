@@ -10,16 +10,20 @@
     "build": "node scripts/build.mjs",
     "frames": "node --import tsx scripts/render-frames.ts",
     "browser-check": "node scripts/browser-check.mjs",
-    "handoff": "node --import tsx scripts/build-handoff.ts"
+    "handoff": "node --import tsx scripts/build-handoff.ts",
+    "service": "node --import tsx service/server.ts"
   },
   "devDependencies": {
-    "@napi-rs/canvas": "0.1.68",
     "@types/node": "22.10.2",
     "@types/react": "^18.3.12",
     "esbuild": "0.24.2",
-    "facesjs": "^4.3.3",
     "playwright-core": "^1.49.1",
-    "tsx": "4.19.2",
     "typescript": "5.7.2"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "0.1.68",
+    "facesjs": "^4.3.3",
+    "ffmpeg-static": "^5.2.0",
+    "tsx": "4.19.2"
   }
 }

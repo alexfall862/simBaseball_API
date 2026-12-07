@@ -933,3 +933,44 @@ def wbc_step_job(ctx: JobContext) -> Dict[str, Any]:
                                       "draft", "recruiting", "ifa", "admin"]}})
 def milestone_job(ctx: JobContext) -> Dict[str, Any]:
     return {"title": ctx.params.get("title"), "category": ctx.params.get("category")}
+
+
+# ---------------------------------------------------------------------------
+# Discord (docs/discord_and_clips.md)
+# ---------------------------------------------------------------------------
+def _discord_message_choices() -> List[str]:
+    from services.discord_config import MESSAGE_KEYS
+    return list(MESSAGE_KEYS)
+
+
+@job("discord_post", title="Discord: post what is due",
+     description="Posts every Discord message that is due and has not gone out: home-run clips after a "
+                 "subweek; the weekly reel, hitters and pitchers of the week, slumps, hot and cold teams and "
+                 "standings after a week; new signings; recruiting commitments and class rankings. Where each "
+                 "goes is set on the Discord page. Each post is made once, so this is safe to schedule every "
+                 "few minutes.",
+     group="discord", long_running=True,
+     params={"message": {"type": "str", "optional": True, "label": "Message", "choices": _discord_message_choices(),
+                         "help": "Blank = everything that is due."},
+             "season_week": {"type": "int", "optional": True, "label": "Week",
+                             "help": "Blank = the latest finished week or subweek."},
+             "season_subweek": {"type": "str", "optional": True, "label": "Subweek", "choices": list(SUBWEEKS)},
+             "force": {"type": "bool", "default": False, "label": "Post again",
+                       "help": "Post even if it has already gone out."}})
+def discord_post(ctx: JobContext) -> Dict[str, Any]:
+    from services import discord_config
+    from services.discord_posts import post_due
+    with ctx.engine.connect() as conn:
+        discord_config.ensure_tables(conn)
+        mode = discord_config.mode(conn)
+    if mode == "off":
+        ctx.skip("Discord posting is off")
+    message = ctx.params.get("message") or None
+    out = post_due(ctx.engine, [message] if message else None,
+                   week=ctx.params.get("season_week") or None,
+                   subweek=ctx.params.get("season_subweek") or None,
+                   force=bool(ctx.params.get("force")), log=ctx.log)
+    out["mode"] = mode
+    if out["failed"] and (message or len(out["failed"]) == len(out["results"])):
+        raise RuntimeError("; ".join(f"{k}: {out['results'][k]['error']}" for k in out["failed"]))
+    return out

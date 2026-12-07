@@ -83,11 +83,26 @@ export function drawFrame(ctx: Ctx2D, p: Prepared, tMs: number): void {
     const card = timeline.options.outroCard!;
     drawCard(ctx, view, cast, card.title, card.subtitle, width, height);
   } else if (phase === 'card') {
-    drawCard(ctx, view, cast, m.beat.text || 'Play', matchupTitle(view).title, width, height);
+    const inPlay = m.beat.in_play;
+    if (inPlay) {
+      // The result of a ball in play that has no field animation.
+      const name = inPlay.text ?? (inPlay.result ?? 'In play').replace(/_/g, ' ');
+      const bits = [matchupTitle(view).title.split(' vs ')[0] ?? ''];
+      if (inPlay.display.exit_velocity_mph != null) bits.push(`${inPlay.display.exit_velocity_mph.toFixed(1)} mph`);
+      if (inPlay.display.distance_ft != null && inPlay.display.trajectory === 'air') bits.push(`${Math.round(inPlay.display.distance_ft)} ft`);
+      drawCard(ctx, view, cast, name, bits.filter(Boolean).join('  ·  '), width, height);
+    } else {
+      drawCard(ctx, view, cast, m.beat.text || 'Play', matchupTitle(view).title, width, height);
+    }
   } else if (phase === 'field' || phase === 'field_hold') {
     const tracks = m.beat.field_tracks!;
     // The play runs faster than the engine's clock; the tracks keep engine time.
-    const playMs = phase === 'field' ? Math.min(m.localMs * timeline.options.fieldRate, tracks.duration_ms) : tracks.duration_ms;
+    // A trimmed play (fieldTailMs) holds on its last shown moment, not the play's end.
+    const shownMs = (m.segment.endMs - m.segment.startMs) * timeline.options.fieldRate;
+    const fieldSeg = phase === 'field' ? m.segment : timeline.segments.find((s) => s.beat === m.segment.beat && s.phase === 'field');
+    const endMs = fieldSeg ? Math.min((fieldSeg.endMs - fieldSeg.startMs) * timeline.options.fieldRate, tracks.duration_ms) : tracks.duration_ms;
+    const trimmed = endMs < tracks.duration_ms - 1;
+    const playMs = phase === 'field' ? Math.min(m.localMs * timeline.options.fieldRate, shownMs, tracks.duration_ms) : trimmed ? endMs : tracks.duration_ms;
     drawFieldScene(ctx, view, cast, { beat: m.beat, tMs: playMs, finished: phase === 'field_hold' }, width, height);
   } else {
     drawBatteryScene(ctx, view, cast, { beat: m.beat, phase, progress: m.progress, localMs: m.localMs }, width, height);
