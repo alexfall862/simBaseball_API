@@ -11,6 +11,7 @@ from sqlalchemy import MetaData, Table, select, and_
 
 logger = logging.getLogger(__name__)
 from services.sim_failure_log import log_phase2_failure, log_missing_games
+from services.pbp_codec import encode_pbp
 
 
 # ---------------------------------------------------------------------------
@@ -139,46 +140,69 @@ class EnginePlayerView:
         return self.data
 
 
-# Fields to strip from play-by-play before storage.
-# These are engine-internal diagnostics that have no frontend display value
-# and account for ~40-60% of PBP storage size.
-_PBP_STRIP_KEYS = frozenset({
-    "At_Bat_Modifiers",
-    "Interaction_Data",
-    "Timing_Diagnostics",
-    "Catch Probability",  # engine key is space-separated, not "Catch_Probability"
-    "Pre_R1",
-    "Pre_R2",
-    "Pre_R3",
-})
+# Fields to strip from play-by-play before storage: none. The compressed
+# column is the one stored copy of the engine's full action list, diagnostics
+# included (the engine's duplicate inside the boxscore is dropped instead, see
+# _prepare_result_json). services.pbp_codec hides the internal keys from every
+# public reader, so public output is unchanged.
+_PBP_STRIP_KEYS = frozenset()
+
+# The few Interaction_Data values the replay needs, lifted into "Viz" when the
+# engine has not already emitted a Viz block (engines before the replay work).
+_VIZ_FROM_INTERACTION = (
+    "final_location", "batter_hand", "pitcher_hand",
+    "eff_pthrowpower", "eff_power",
+)
 
 
 def _trim_play_by_play(pbp_raw):
     """Strip bulky engine-internal fields from play-by-play before storage."""
     if not isinstance(pbp_raw, list):
         return pbp_raw
-    return [
-        {k: v for k, v in play.items() if k not in _PBP_STRIP_KEYS}
-        for play in pbp_raw
-    ]
+    out = []
+    for play in pbp_raw:
+        trimmed = {k: v for k, v in play.items() if k not in _PBP_STRIP_KEYS}
+        if not trimmed.get("Viz"):
+            interaction = play.get("Interaction_Data")
+            if isinstance(interaction, dict):
+                viz = {k: interaction[k] for k in _VIZ_FROM_INTERACTION
+                       if interaction.get(k) is not None}
+                if viz:
+                    trimmed["Viz"] = viz
+        out.append(trimmed)
+    return out
 
 
 def _prepare_result_json(result, game_result_data, league_level):
     """
-    Build (boxscore_str, pbp_str) for storage.
+    Build (boxscore_str, pbp_blob) for storage.
 
     PBP/boxscore are stored for MLB (level 9) only — lower levels generate the
-    bulk of games and this data is never viewed. PBP is trimmed of bulky
-    engine-internal diagnostics first (see _PBP_STRIP_KEYS).
+    bulk of games and this data is never viewed. PBP is compressed for
+    game_results.play_by_play_z (services.pbp_codec).
+
+    The engine's boxscore carries its own verbatim copy of the action list
+    (boxscore.stats.playbyplay, ~800 KB a game). That copy is not stored: the
+    compressed column holds the same data. If a result ever arrives with no
+    top-level play_by_play, the boxscore's copy is used as the source, so
+    nothing is lost either way.
     """
     if league_level != 9:
         return None, None
     boxscore_raw = result.get("boxscore") or game_result_data.get("boxscore")
     pbp_raw = result.get("play_by_play") or game_result_data.get("play_by_play")
+    if isinstance(boxscore_raw, dict) and isinstance(boxscore_raw.get("stats"), dict) \
+            and "playbyplay" in boxscore_raw["stats"]:
+        box_stats = boxscore_raw["stats"]
+        if not pbp_raw:
+            pbp_raw = box_stats.get("playbyplay")
+        # Copies, so the caller's result dict is left as it was.
+        boxscore_raw = {**boxscore_raw,
+                        "stats": {k: v for k, v in box_stats.items() if k != "playbyplay"}}
     boxscore_str = json.dumps(boxscore_raw) if boxscore_raw else None
     pbp_trimmed = _trim_play_by_play(pbp_raw) if pbp_raw else None
-    pbp_str = json.dumps(pbp_trimmed) if pbp_trimmed else None
-    return boxscore_str, pbp_str
+    pbp_blob = encode_pbp(pbp_trimmed)
+    return boxscore_str, pbp_blob
 
 
 def _load_position_weights(conn):
@@ -2243,12 +2267,14 @@ def _store_game_results(
             (game_id, season, league_level, season_week, season_subweek,
              home_team_id, away_team_id, home_score, away_score,
              winning_team_id, losing_team_id, winning_org_id, losing_org_id,
-             game_outcome, boxscore_json, play_by_play_json, game_type, completed_at)
+             game_outcome, boxscore_json, play_by_play_json, play_by_play_z,
+             game_type, completed_at)
         VALUES
             (:game_id, :season, :league_level, :season_week, :season_subweek,
              :home_team_id, :away_team_id, :home_score, :away_score,
              :winning_team_id, :losing_team_id, :winning_org_id, :losing_org_id,
-             :game_outcome, :boxscore_json, :play_by_play_json, :game_type, NOW())
+             :game_outcome, :boxscore_json, NULL, :play_by_play_z,
+             :game_type, NOW())
         AS new_row ON DUPLICATE KEY UPDATE
             home_score         = new_row.home_score,
             away_score         = new_row.away_score,
@@ -2259,6 +2285,7 @@ def _store_game_results(
             game_outcome       = new_row.game_outcome,
             boxscore_json      = new_row.boxscore_json,
             play_by_play_json  = new_row.play_by_play_json,
+            play_by_play_z     = new_row.play_by_play_z,
             game_type          = new_row.game_type,
             completed_at       = NOW()
     """)
@@ -2338,7 +2365,7 @@ def _store_game_results(
              else game_row["game_type"]) or "regular"
         )
 
-        boxscore_str, pbp_str = _prepare_result_json(
+        boxscore_str, pbp_blob = _prepare_result_json(
             result, game_result_data, league_level)
 
         try:
@@ -2358,7 +2385,7 @@ def _store_game_results(
                 "losing_org_id": losing_org_id,
                 "game_outcome": game_outcome,
                 "boxscore_json": boxscore_str,
-                "play_by_play_json": pbp_str,
+                "play_by_play_z": pbp_blob,
                 "game_type": game_type,
             })
             count += 1
@@ -2430,12 +2457,14 @@ def _store_game_results_bulk(
             (game_id, season, league_level, season_week, season_subweek,
              home_team_id, away_team_id, home_score, away_score,
              winning_team_id, losing_team_id, winning_org_id, losing_org_id,
-             game_outcome, boxscore_json, play_by_play_json, game_type, completed_at)
+             game_outcome, boxscore_json, play_by_play_json, play_by_play_z,
+             game_type, completed_at)
         VALUES
             (:game_id, :season, :league_level, :season_week, :season_subweek,
              :home_team_id, :away_team_id, :home_score, :away_score,
              :winning_team_id, :losing_team_id, :winning_org_id, :losing_org_id,
-             :game_outcome, :boxscore_json, :play_by_play_json, :game_type, NOW())
+             :game_outcome, :boxscore_json, NULL, :play_by_play_z,
+             :game_type, NOW())
         AS new_row ON DUPLICATE KEY UPDATE
             home_score         = new_row.home_score,
             away_score         = new_row.away_score,
@@ -2446,6 +2475,7 @@ def _store_game_results_bulk(
             game_outcome       = new_row.game_outcome,
             boxscore_json      = new_row.boxscore_json,
             play_by_play_json  = new_row.play_by_play_json,
+            play_by_play_z     = new_row.play_by_play_z,
             game_type          = new_row.game_type,
             completed_at       = NOW()
     """)
@@ -2501,7 +2531,7 @@ def _store_game_results_bulk(
         season_subweek = str((game_row.get("season_subweek") if isinstance(game_row, dict) else game_row["season_subweek"]) or "a")
         game_type = str((game_row.get("game_type") if isinstance(game_row, dict) else game_row["game_type"]) or "regular")
 
-        boxscore_str, pbp_str = _prepare_result_json(
+        boxscore_str, pbp_blob = _prepare_result_json(
             result, game_result_data, league_level)
 
         all_params.append({
@@ -2520,7 +2550,7 @@ def _store_game_results_bulk(
             "losing_org_id": losing_org_id,
             "game_outcome": game_outcome,
             "boxscore_json": boxscore_str,
-            "play_by_play_json": pbp_str,
+            "play_by_play_z": pbp_blob,
             "game_type": game_type,
         })
 
@@ -3894,6 +3924,22 @@ def build_week_payloads(
             conn.rollback()
         except Exception:
             pass
+
+    # Jersey numbers: catch any roster move made since the last run, so
+    # every player has a current number before games are played.
+    if simulate:
+        from services.jersey_numbers import reconcile_safely
+        try:
+            if reconcile_safely(conn) is not None:
+                conn.commit()
+            else:
+                conn.rollback()
+        except Exception:
+            logger.debug("Jersey reconcile failed (non-critical)")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
     tables = _get_core_tables()
     gamelist = tables["gamelist"]

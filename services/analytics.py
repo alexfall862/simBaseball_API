@@ -3270,12 +3270,12 @@ def hr_depth_analysis(
     params["gtype"] = game_type
 
     pbp_sql = sa_text(f"""
-        SELECT gr.play_by_play_json
+        SELECT gr.play_by_play_json, gr.play_by_play_z
         FROM game_results gr
         WHERE gr.season IN ({placeholders})
           AND gr.league_level = :level
           AND gr.game_type = :gtype
-          AND gr.play_by_play_json IS NOT NULL
+          AND (gr.play_by_play_json IS NOT NULL OR gr.play_by_play_z IS NOT NULL)
     """)
     rows = conn.execute(pbp_sql, params).all()
 
@@ -3287,11 +3287,11 @@ def hr_depth_analysis(
     itphr_total = 0
     games_scanned = len(rows)
 
-    for (pbp_raw,) in rows:
-        if not pbp_raw:
-            continue
+    from services.pbp_codec import decode_pbp
+
+    for pbp_text, pbp_blob in rows:
         try:
-            plays = _json.loads(pbp_raw) if isinstance(pbp_raw, str) else pbp_raw
+            plays = decode_pbp(pbp_text, pbp_blob)
         except (ValueError, TypeError):
             continue
         if not isinstance(plays, list):

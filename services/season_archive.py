@@ -123,9 +123,12 @@ def _clean_game_results_json(engine, conn, season_id: int,
                              dry_run: bool) -> Dict[str, Any]:
     """NULL out heavy JSON columns from game_results.
 
-    - Levels 3-8: NULL both boxscore_json and play_by_play_json
-    - Level 9 regular: NULL play_by_play_json only (keep boxscores)
+    - Levels 3-8: NULL boxscore_json and play-by-play
+    - Level 9 regular: NULL play-by-play only (keep boxscores)
     - Level 9 playoff: keep everything
+
+    Play-by-play lives in play_by_play_z (compressed) or, for rows written
+    before compression, play_by_play_json; both are cleared.
     """
     # Count MiLB (levels 3-8)
     milb_count = conn.execute(text("""
@@ -134,7 +137,8 @@ def _clean_game_results_json(engine, conn, season_id: int,
         WHERE gl.season = :sid
           AND gl.league_level BETWEEN 3 AND 8
           AND (gr.boxscore_json IS NOT NULL
-               OR gr.play_by_play_json IS NOT NULL)
+               OR gr.play_by_play_json IS NOT NULL
+               OR gr.play_by_play_z IS NOT NULL)
     """), {"sid": season_id}).first()[0]
 
     # Count MLB regular season PBP
@@ -144,7 +148,8 @@ def _clean_game_results_json(engine, conn, season_id: int,
         WHERE gl.season = :sid
           AND gl.league_level = 9
           AND gr.game_type = 'regular'
-          AND gr.play_by_play_json IS NOT NULL
+          AND (gr.play_by_play_json IS NOT NULL
+               OR gr.play_by_play_z IS NOT NULL)
     """), {"sid": season_id}).first()[0]
 
     milb_updated = 0
@@ -156,7 +161,8 @@ def _clean_game_results_json(engine, conn, season_id: int,
             UPDATE game_results gr
             JOIN gamelist gl ON gl.id = gr.game_id
             SET gr.boxscore_json = NULL,
-                gr.play_by_play_json = NULL
+                gr.play_by_play_json = NULL,
+                gr.play_by_play_z = NULL
             WHERE gl.season = :sid
               AND gl.league_level BETWEEN 3 AND 8
         """), {"sid": season_id})
@@ -166,7 +172,8 @@ def _clean_game_results_json(engine, conn, season_id: int,
         r = conn.execute(text("""
             UPDATE game_results gr
             JOIN gamelist gl ON gl.id = gr.game_id
-            SET gr.play_by_play_json = NULL
+            SET gr.play_by_play_json = NULL,
+                gr.play_by_play_z = NULL
             WHERE gl.season = :sid
               AND gl.league_level = 9
               AND gr.game_type = 'regular'

@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import text as sa_text
 
 from services.league_calendar import season_id_sql
+from services.pbp_codec import load_pbp
 
 
 # --- Allowlisted columns per source (NEVER add stamina_cost / league_year_id) ---
@@ -189,13 +190,13 @@ def _split_home_away(lines: List[dict], home_tid: int, away_tid: int):
     return home, away
 
 
-def _linescore_innings(pbp_json) -> Optional[List[Dict[str, int]]]:
+def _linescore_innings(game_row) -> Optional[List[Dict[str, int]]]:
     """Per-inning runs from PBP (MLB only). None when no PBP stored."""
-    if not pbp_json:
-        return None
     try:
-        plays = json.loads(pbp_json) if isinstance(pbp_json, str) else pbp_json
+        plays = load_pbp(game_row)
     except (ValueError, TypeError):
+        return None
+    if not plays:
         return None
     end = {}
     for pl in plays:
@@ -236,7 +237,7 @@ def _assemble_game(g, bat, pit, fld, subs) -> dict:
     def _sum(lines, key):
         return sum(int(x.get(key) or 0) for x in lines)
 
-    innings = _linescore_innings(g.get("play_by_play_json"))
+    innings = _linescore_innings(g)
     home_score, away_score = int(g["home_score"]), int(g["away_score"])
 
     return {
@@ -298,6 +299,7 @@ def iter_boxscore_games(engine, *, filters: Dict[str, Any], since: int,
                        gr.league_level, gr.game_type, gr.completed_at,
                        gr.home_team_id, gr.away_team_id, gr.home_score, gr.away_score,
                        gr.winning_team_id, gr.game_outcome, gr.play_by_play_json,
+                       gr.play_by_play_z,
                        ht.team_abbrev AS home_abbrev, ht.team_city AS home_city,
                        ht.team_name AS home_name, ht.ballpark_name AS venue,
                        at2.team_abbrev AS away_abbrev, at2.team_city AS away_city,

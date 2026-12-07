@@ -47,6 +47,51 @@ from services.contract_ops import (
 transactions_bp = Blueprint("transactions", __name__)
 
 
+@transactions_bp.after_request
+def _reconcile_jerseys_after_move(response):
+    """
+    After any successful roster-changing request, give a jersey number to
+    every player whose roster changed (services.jersey_numbers). Runs in its
+    own transaction and can never fail the request that triggered it.
+    """
+    if request.method in ("POST", "PUT") and 200 <= response.status_code < 300:
+        try:
+            from sqlalchemy import text as sa_text
+            from services.jersey_numbers import reconcile_safely
+
+            body = request.get_json(silent=True) or {}
+            org_ids = set()
+            for key in ("org_id", "org_a_id", "org_b_id",
+                        "proposing_org_id", "receiving_org_id"):
+                try:
+                    if body.get(key) is not None:
+                        org_ids.add(int(body[key]))
+                except (TypeError, ValueError):
+                    pass
+            with get_engine().begin() as conn:
+                # Promote / demote and similar name only the contract.
+                if not org_ids and body.get("contract_id") is not None:
+                    try:
+                        for (oid,) in conn.execute(sa_text("""
+                            SELECT DISTINCT s.orgID
+                            FROM contracts c
+                            JOIN contractDetails d
+                              ON d.contractID = c.id AND d.year = c.current_year
+                            JOIN contractTeamShare s
+                              ON s.contractDetailsID = d.id AND s.isHolder = 1
+                            WHERE c.id = :cid
+                        """), {"cid": int(body["contract_id"])}):
+                            org_ids.add(int(oid))
+                    except (TypeError, ValueError):
+                        pass
+                # The organisations involved when known (a few ms); otherwise
+                # the whole league (trade proposals accepted by id, etc.).
+                reconcile_safely(conn, org_ids or None)
+        except Exception:
+            pass
+    return response
+
+
 def _json_serial(obj):
     """JSON serializer for objects not handled by default."""
     if isinstance(obj, Decimal):
@@ -71,6 +116,36 @@ def _require_json(*keys):
 def _league_year_id_from_body(body):
     """Get league_year_id from body, with fallback to query param."""
     return body.get("league_year_id") or request.args.get("league_year_id", type=int)
+
+
+# -----------------------------------------------------------------------
+# Jersey numbers
+# -----------------------------------------------------------------------
+
+@transactions_bp.post("/transactions/jersey")
+def api_set_jersey():
+    """
+    An organisation chooses the number one of its players wears.
+    Body: player_id, org_id, jersey_number ("0", "00" or 1-99).
+    """
+    body, err = _require_json("player_id", "org_id", "jersey_number")
+    if err:
+        return err
+    try:
+        from services.jersey_numbers import set_jersey_number
+        engine = get_engine()
+        with engine.begin() as conn:
+            result = set_jersey_number(
+                conn,
+                player_id=int(body["player_id"]),
+                org_id=int(body["org_id"]),
+                number=body["jersey_number"],
+            )
+        return jsonify(result), 200
+    except (ValueError, TypeError) as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
 
 
 # -----------------------------------------------------------------------

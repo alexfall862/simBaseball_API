@@ -1,6 +1,7 @@
 # Visual Game Replay: Plan
 
-Status: **PLAN, agreed 2026-12-06. Nothing built yet.**
+Status: **Phases 0, 1 and 2 built 2026-12-06, not yet deployed.** Phases 3-7 not started.
+See section 14 for what was built, how to deploy it, and what the work found.
 
 Goal: let users watch simulated baseball games, in the way the volleyball sim
 (`H:\volleyball\volleyball`) lets users watch rallies: a browser viewer, a
@@ -372,3 +373,152 @@ soon as phase 2 produces a payload.
 - **Old games have no new fields.** Games ingested before phase 1 lack
   `Play_Events` and `Viz`; the retained season 1 playoff games will not be
   replayable unless a fallback choreography from the old strings is written.
+
+---
+
+## 14. Built so far (phases 0, 1 and 2)
+
+### Phase 0, in this repo
+
+| Piece | Where |
+|---|---|
+| Compression codec, public / internal read views | `services/pbp_codec.py` |
+| Write path, ingestion keeps replay fields | `services/game_payload.py` (`_trim_play_by_play`, `_prepare_result_json`, both result INSERTs) |
+| Readers switched to the codec | `games/__init__.py`, `services/analytics.py`, `services/game_export.py` |
+| Archive clears both columns | `services/season_archive.py` |
+| Jersey numbers | `services/jersey_numbers.py`, `POST /transactions/jersey`, `jersey_number` on `/orgs/<abbrev>/roster` |
+| Logo seed data | `seeding/team_logos.json` |
+| Migration | `migrations/game_replay_phase0.sql` |
+| Migration and one-off steps | `scripts/game_replay_phase0.py` |
+| Tests | `tests/test_game_replay_phase0.py` |
+
+Differences from the plan above:
+
+- Jersey numbers live in a `player_jersey` table, not columns on
+  `simbbPlayers`. Roster queries select every player column, which would have
+  exposed the hidden preference.
+- Roster moves are written from too many places to hook one by one, so numbers
+  are reconciled: after every successful `/transactions/*` write, and before
+  each batch of games is built. A move made by another route (draft, free
+  agency, waivers, rollover) gets its number at the next of those two moments.
+- 75% of players have a preferred number, weighted to 1-5, round tens, doubles
+  and 0 / 00.
+- On a move a player takes the first of these that is free on the new roster:
+  the number he wears if a user chose it, his preferred number, the number he
+  wears, a random number.
+- The compressed column keeps the engine's whole action list, diagnostics
+  included (`Interaction_Data`, `At_Bat_Modifiers`). The codec hides them from
+  every public reader. This replaces the duplicate the engine put inside the
+  boxscore, which is no longer stored (see "Found along the way").
+- National (WBC) teams get no logo: their abbreviations collide with pro teams
+  (COL is both Colombia and Colorado).
+
+### Deploying phase 0
+
+1. Back up the database.
+2. `python scripts/game_replay_phase0.py migrate --apply`
+3. Deploy the code. **The migration must come first**: the result INSERT and
+   every play-by-play reader name `game_results.play_by_play_z`.
+4. `seed-logos --apply`, `backfill-pbp --apply`, `assign-jerseys --apply`
+   (any order; each is a dry run without `--apply`).
+
+### Phase 1, in the engine (`D:\BBall\BaseballGameV5`)
+
+New keys on every play-by-play action, documented in the engine's
+`PLAY_BY_PLAY_SCHEMA.md`: `Play_Events`, `Runner_Moves`, `Play_Timing`, `Viz`.
+Edits are in `Action.py`, `defense.py` and `Steals.py` and add no random draws.
+
+Check performed: 150 seeded games on a real MLB payload
+(`engine_payload_sample.json`), committed engine against edited engine. Every
+game was byte-for-byte identical once the four new keys were removed.
+
+### Measured
+
+- One real MLB game: 54 KB compressed play-by-play (everything kept) plus a
+  21 KB boxscore. Before: about 340 KB of play-by-play text plus an 836 KB
+  boxscore.
+- Jersey reconcile: 7 s for the first league-wide run (29,158 players), 0.4 s
+  league-wide when nothing moved, a few ms for one organisation.
+- Logos: 492 of 505 teams matched. Unmatched: the 13 national teams.
+
+### Phase 2, in this repo
+
+| Piece | Where |
+|---|---|
+| Display stats (velocity, exit velocity, distance, home-to-first) | `services/replay_display.py` |
+| Plate view: pitch location, movement, release, batter action | `services/replay_plate.py` |
+| Matchup grouping, manifest, view payload, DB loading | `services/replay_view.py` |
+| Endpoints | `games/__init__.py` |
+| Tests, and one real game as a fixture | `tests/test_replay_view.py`, `tests/fixtures/replay_game.pbz` |
+
+```
+GET /api/v1/games/<game_id>/replay-manifest
+GET /api/v1/games/<game_id>/replay/<n>/view        n = matchup number, from 1
+```
+
+Both are public and cached for five minutes. 404 `not_retained` means the game
+has no stored play-by-play (never stored, or pruned by the archive); 404
+`not_found` means no such game or matchup.
+
+- **Manifest:** every matchup with batter, pitcher, result, description, outs,
+  score after, pitch count and tags (`scoring`, `home_run`, `strikeout`,
+  `double_play`, `baserunning`, `error`). Matchups are the same groups as the
+  v2 play-by-play's at-bats.
+- **View:** teams (colours, logo), people (name, jersey number, position), the
+  defence, the strike zone, and `beats`. A beat is a pitch, a steal, a pickoff
+  or an intentional walk, with counts, outs, bases and score before and after.
+  - A pitch beat has `pitch`: type, velocity, call, in or out of the zone,
+    location, release point, break, flight time and a 7-point path, plus what
+    the batter did. Catcher's view, in feet.
+  - A pitch put in play also has `in_play`: result, display stats, direction,
+    depth, the engine's fielding events and its times.
+  - `field_tracks` is null on every field beat until phase 3.
+- **No ratings leave the API.** A test scans every view of the fixture game for
+  rating keys.
+- Games stored before the replay fields existed still build: pitch location
+  falls back to the call, and runner detail is absent.
+- Sizes on the rehearsal database: manifest 26 KB in 82 ms, a view 8 KB in 26 ms.
+
+### Engine bug fixes (2026-12-06, change outcomes)
+
+Asked for after the findings below. Unlike the phase 1 edits, these change
+results, so seeded games no longer reproduce older runs.
+
+1. **Lost batters and runners** (`defense.py`, `_settle_runners`). At the end
+   of a fielding play every runner who is not out is put on a legal base. A
+   batter who had not quite reached first takes first, pushing any forced
+   runners up. Two runners who ended on one base no longer overwrite each
+   other: the trailing runner holds a base back.
+2. **Steals into an occupied base** (`Steals.py`). A runner no longer attempts
+   to steal a base another runner holds.
+
+Effect, 400 seeded games of one matchup, both teams combined, per game:
+
+| | Before | After |
+|---|---|---|
+| Runs | 9.87 | 11.10 |
+| Singles | 13.43 | 12.94 |
+| Double plays | 1.42 | 1.84 |
+| Steal attempts | 2.23 | 2.00 |
+| Runners lost (120 games) | 568 | 0 |
+
+Scoring rises about 12% on this matchup, because roughly four batters a game
+who used to vanish now stay on base. The matchup is one real MLB payload with
+several slow runners, so the league-wide effect may be smaller. Balance will
+need another look.
+
+### Found along the way
+
+1. **`boxscore_json` held a second copy of the play-by-play. Fixed for new
+   games.** The engine's `boxscore.stats.playbyplay` is the same list it
+   returns as `play_by_play`, and the API stored the boxscore verbatim: about
+   800 KB per MLB game, kept after the season archive. New games drop that
+   copy and keep all of its data in the compressed column instead. Two
+   consequences: the diagnostics now leave with the play-by-play at archive
+   (before, they survived by accident inside the boxscore), and **existing
+   rows are untouched**, so season 1's boxscores still carry their copy. That
+   copy is the only place season 1's regular-season play-by-play still exists.
+2. **The engine dropped runners. Fixed** (above).
+3. **A steal attempt can be followed by a pitch in the same action** (rare,
+   not changed): the action carries `Is_StealAttempt` and a pitch result
+   together. The view shows it as two beats.

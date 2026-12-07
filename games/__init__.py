@@ -2056,7 +2056,7 @@ def get_game_boxscore(game_id: int):
             gr = conn.execute(sa_text("""
                 SELECT gr.game_id, gr.home_team_id, gr.away_team_id,
                        gr.home_score, gr.away_score, gr.game_outcome,
-                       gr.boxscore_json, gr.play_by_play_json,
+                       gr.boxscore_json, gr.play_by_play_json, gr.play_by_play_z,
                        gr.completed_at, gr.season_week,
                        gr.season_subweek, gr.league_level,
                        ht.team_abbrev AS home_abbrev, at2.team_abbrev AS away_abbrev
@@ -2176,11 +2176,11 @@ def get_game_boxscore(game_id: int):
         # ---- Build inning-by-inning linescore from play-by-play ----
         linescore = None
         pbp_parsed = None
-        pbp_raw = gr["play_by_play_json"]
         boxscore_raw = gr["boxscore_json"]
 
-        if pbp_raw:
-            pbp_parsed = _json.loads(pbp_raw) if isinstance(pbp_raw, str) else pbp_raw
+        from services.pbp_codec import load_pbp
+        pbp_parsed = load_pbp(gr)
+        if pbp_parsed:
             if isinstance(pbp_parsed, list) and pbp_parsed:
                 linescore = _build_linescore(
                     pbp_parsed,
@@ -2296,7 +2296,7 @@ def get_game_play_by_play(game_id: int):
     try:
         with engine.connect() as conn:
             row = conn.execute(sa_text("""
-                SELECT gr.play_by_play_json,
+                SELECT gr.play_by_play_json, gr.play_by_play_z,
                        ht.team_abbrev AS home_abbrev,
                        at2.team_abbrev AS away_abbrev
                 FROM game_results gr
@@ -2309,8 +2309,8 @@ def get_game_play_by_play(game_id: int):
             return jsonify(error="not_found",
                            message=f"No results for game {game_id}"), 404
 
-        pbp = row["play_by_play_json"]
-        data = (_json.loads(pbp) if isinstance(pbp, str) else pbp) if pbp is not None else []
+        from services.pbp_codec import load_pbp
+        data = load_pbp(row) or []
 
         if fmt != "v2":
             return jsonify(game_id=game_id, play_by_play=data), 200
@@ -2339,6 +2339,57 @@ def get_game_play_by_play(game_id: int):
     except SQLAlchemyError as e:
         current_app.logger.exception("get_game_play_by_play: db error")
         return jsonify(error="database_error", message=str(e)), 500
+
+
+# ---------------------------------------------------------------------------
+# Visual replay (docs/game_replay_plan.md): matchup manifest and view payloads
+# ---------------------------------------------------------------------------
+
+def _replay_response(build):
+    """Run a replay builder against a connection and map its errors."""
+    from services.replay_view import ReplayNotAvailable
+
+    try:
+        with get_engine().connect() as conn:
+            payload = build(conn)
+    except ReplayNotAvailable as e:
+        # The game exists but its play-by-play was never stored or was pruned
+        # by the season archive. Box score and results remain available.
+        return jsonify(error="not_retained", message=str(e)), 404
+    except LookupError as e:
+        return jsonify(error="not_found", message=str(e)), 404
+    except SQLAlchemyError as e:
+        current_app.logger.exception("replay: db error")
+        return jsonify(error="database_error", message=str(e)), 500
+    if payload is None:
+        return jsonify(error="not_found", message="No such matchup"), 404
+    resp = jsonify(payload)
+    resp.headers["Cache-Control"] = "public, max-age=300"
+    return resp, 200
+
+
+@games_bp.get("/games/<int:game_id>/replay-manifest")
+def get_game_replay_manifest(game_id: int):
+    """
+    Every matchup (pitcher against batter) in a game, in order: who, the
+    result, a one-line description, the score after it, and tags. Use ``n``
+    with /games/<id>/replay/<n>/view. 404 ``not_retained`` when the game has
+    no stored play-by-play.
+    """
+    from services.replay_view import manifest_for_game
+    return _replay_response(lambda conn: manifest_for_game(conn, game_id))
+
+
+@games_bp.get("/games/<int:game_id>/replay/<int:n>/view")
+def get_game_replay_view(game_id: int, n: int):
+    """
+    Everything the replay renderer needs for matchup ``n`` (1-based): teams,
+    people, the defence, and each beat (pitch, steal, pickoff, intentional
+    walk) with pitch location and movement, display stats, counts, bases and
+    score. Contains no ratings.
+    """
+    from services.replay_view import view_for_matchup
+    return _replay_response(lambda conn: view_for_matchup(conn, game_id, n))
 
 
 @games_bp.get("/games/results")
@@ -2826,7 +2877,8 @@ def export_play_by_play_endpoint():
     fmt = (request.args.get("format", "ndjson") or "ndjson").lower()
     engine = get_engine()
 
-    where = ["gr.league_level = 9", "gr.play_by_play_json IS NOT NULL", "gr.game_id > :since"]
+    from services.pbp_codec import load_pbp, present_sql
+    where = ["gr.league_level = 9", present_sql("gr"), "gr.game_id > :since"]
     params = {"since": since or 0}
     if season:
         where.append("gr.season = " + season_id_sql("season")); params["season"] = season
@@ -2838,8 +2890,7 @@ def export_play_by_play_endpoint():
 
     def _norm(row):
         try:
-            raw = row["play_by_play_json"]
-            plays = json.loads(raw) if isinstance(raw, str) else raw
+            plays = load_pbp(row)
             if not plays:
                 return None
             return normalize_game(
@@ -2854,7 +2905,7 @@ def export_play_by_play_endpoint():
         from sqlalchemy import text as sa_text
         with engine.connect() as conn:
             return conn.execute(sa_text(f"""
-                SELECT gr.game_id, gr.play_by_play_json,
+                SELECT gr.game_id, gr.play_by_play_json, gr.play_by_play_z,
                        ht.team_abbrev AS home_abbrev, at2.team_abbrev AS away_abbrev
                 FROM game_results gr
                 JOIN teams ht ON ht.id = gr.home_team_id

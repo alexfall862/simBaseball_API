@@ -1127,6 +1127,14 @@ def get_org_roster(org_abbrev: str):
             except Exception as exc:
                 logger.warning("_attach_injury_and_stamina_to_players failed: %s", exc, exc_info=True)
 
+            # Attach jersey numbers (worn number only; the preference is hidden)
+            try:
+                from services.jersey_numbers import attach_jersey_numbers
+                with conn.begin_nested():
+                    attach_jersey_numbers(conn, players_out)
+            except Exception:
+                logger.exception("rosters: jersey number attach failed")
+
     except SQLAlchemyError:
         return (
             jsonify(
