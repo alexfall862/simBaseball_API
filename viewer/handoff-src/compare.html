@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baseball replay: reference comparison</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; background: #f3f4f6; color: #111827; }
+  .row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 18px; }
+  .row img, .row canvas { width: 100%; height: auto; border: 1px solid #d1d5db; background: #fff; }
+  .ok { color: #047857; } .bad { color: #b91c1c; }
+  h3 { margin: 4px 0; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>Baseball replay: reference frames vs this browser</h1>
+<p>Left: the server's frame (PNG). Middle: drawn here by <code>simbb-field-view.js</code> from <code>view.json</code>. Right: differences (red; brighter is larger).
+Serve this folder's parent over HTTP (for example <code>npx serve</code> in <code>replay-viewer/</code>) and open <code>/reference/compare.html</code>.</p>
+<div id="summary">Loading…</div>
+<div id="rows"></div>
+<script type="module">
+import { drawFrame, loadAssets, loadFonts, matchupTimeline, prepare } from '../simbb-field-view.js';
+
+const [view, list] = await Promise.all([fetch('view.json').then((r) => r.json()), fetch('frames.json').then((r) => r.json())]);
+await loadFonts('../fonts');
+const assets = await loadAssets(view);
+const prepared = prepare(view, matchupTimeline(view), assets);
+const W = prepared.width;
+const H = prepared.height;
+const results = [];
+for (const f of list.frames) {
+  const mine = document.createElement('canvas');
+  mine.width = W;
+  mine.height = H;
+  drawFrame(mine.getContext('2d'), prepared, f.t);
+  const ref = await new Promise((resolve) => { const i = new Image(); i.onload = () => resolve(i); i.src = f.file; });
+  const refCanvas = document.createElement('canvas');
+  refCanvas.width = W;
+  refCanvas.height = H;
+  refCanvas.getContext('2d').drawImage(ref, 0, 0);
+  const a = mine.getContext('2d').getImageData(0, 0, W, H).data;
+  const b = refCanvas.getContext('2d').getImageData(0, 0, W, H).data;
+  const diff = document.createElement('canvas');
+  diff.width = W;
+  diff.height = H;
+  const dctx = diff.getContext('2d');
+  const out = dctx.createImageData(W, H);
+  let differing = 0;
+  for (let p = 0; p < a.length; p += 4) {
+    const d = Math.max(Math.abs(a[p] - b[p]), Math.abs(a[p + 1] - b[p + 1]), Math.abs(a[p + 2] - b[p + 2]));
+    if (d > 32) differing++;
+    out.data[p] = 255;
+    out.data[p + 1] = 255 - Math.min(255, d * 4);
+    out.data[p + 2] = 255 - Math.min(255, d * 4);
+    out.data[p + 3] = 255;
+  }
+  dctx.putImageData(out, 0, 0);
+  const share = differing / (W * H);
+  results.push({ file: f.file, differingPercent: Math.round(share * 100000) / 1000 });
+  const row = document.createElement('div');
+  const title = document.createElement('h3');
+  title.innerHTML = `${f.file} · ${f.phase} · t = ${f.t} ms · <span class="${share < 0.02 ? 'ok' : 'bad'}">${(share * 100).toFixed(2)}% of pixels differ</span>`;
+  const grid = document.createElement('div');
+  grid.className = 'row';
+  grid.append(ref, mine, diff);
+  row.append(title, grid);
+  document.getElementById('rows').append(row);
+}
+const worst = Math.max(...results.map((r) => r.differingPercent));
+document.getElementById('summary').innerHTML = `<b class="${worst < 2 ? 'ok' : 'bad'}">Worst frame: ${worst.toFixed(2)}% of pixels differ by more than 32 levels</b> (under 2% is a match: the edges of text and shapes are antialiased slightly differently by a browser and by the server; nothing is in a different place).`;
+window.__result = results;
+</script>
+</body>
+</html>

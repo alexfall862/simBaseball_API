@@ -155,13 +155,24 @@ _VIZ_FROM_INTERACTION = (
 )
 
 
-def _trim_play_by_play(pbp_raw):
-    """Strip bulky engine-internal fields from play-by-play before storage."""
+# Which levels store play-by-play, and how much of it.
+#   "full"  everything the engine sent, with a slim boxscore beside it (MLB).
+#   "lean"  everything the replay needs, without the two bulky diagnostic
+#           blocks, and no boxscore (college: ~7,750 games a season against
+#           MLB's ~2,430, so the size matters; about 25 KB a game compressed).
+# Every other level stores neither. The season archive clears levels 3-8.
+PBP_STORAGE_BY_LEVEL = {9: "full", 3: "lean"}
+
+_PBP_LEAN_STRIP_KEYS = frozenset({"At_Bat_Modifiers", "Interaction_Data"})
+
+
+def _trim_play_by_play(pbp_raw, strip_keys=_PBP_STRIP_KEYS):
+    """Strip engine-internal fields from play-by-play before storage."""
     if not isinstance(pbp_raw, list):
         return pbp_raw
     out = []
     for play in pbp_raw:
-        trimmed = {k: v for k, v in play.items() if k not in _PBP_STRIP_KEYS}
+        trimmed = {k: v for k, v in play.items() if k not in strip_keys}
         if not trimmed.get("Viz"):
             interaction = play.get("Interaction_Data")
             if isinstance(interaction, dict):
@@ -177,9 +188,10 @@ def _prepare_result_json(result, game_result_data, league_level):
     """
     Build (boxscore_str, pbp_blob) for storage.
 
-    PBP/boxscore are stored for MLB (level 9) only — lower levels generate the
-    bulk of games and this data is never viewed. PBP is compressed for
-    game_results.play_by_play_z (services.pbp_codec).
+    Stored for the levels in PBP_STORAGE_BY_LEVEL only (MLB in full, college
+    lean); the other levels generate the bulk of games and this data is never
+    viewed. PBP is compressed for game_results.play_by_play_z
+    (services.pbp_codec).
 
     The engine's boxscore carries its own verbatim copy of the action list
     (boxscore.stats.playbyplay, ~800 KB a game). That copy is not stored: the
@@ -187,7 +199,8 @@ def _prepare_result_json(result, game_result_data, league_level):
     top-level play_by_play, the boxscore's copy is used as the source, so
     nothing is lost either way.
     """
-    if league_level != 9:
+    storage = PBP_STORAGE_BY_LEVEL.get(league_level)
+    if storage is None:
         return None, None
     boxscore_raw = result.get("boxscore") or game_result_data.get("boxscore")
     pbp_raw = result.get("play_by_play") or game_result_data.get("play_by_play")
@@ -195,6 +208,12 @@ def _prepare_result_json(result, game_result_data, league_level):
     boxscore_raw, box_actions = split_boxscore(boxscore_raw)
     if not pbp_raw:
         pbp_raw = box_actions
+    if storage == "lean":
+        # The replay's fields are kept (Viz is lifted out of Interaction_Data
+        # before that block is dropped); the box score comes from the line
+        # tables, so no boxscore JSON is stored.
+        pbp_trimmed = _trim_play_by_play(pbp_raw, _PBP_LEAN_STRIP_KEYS) if pbp_raw else None
+        return None, encode_pbp(pbp_trimmed)
     boxscore_str = json.dumps(boxscore_raw) if boxscore_raw else None
     pbp_trimmed = _trim_play_by_play(pbp_raw) if pbp_raw else None
     pbp_blob = encode_pbp(pbp_trimmed)

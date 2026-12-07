@@ -229,6 +229,54 @@ def test_boxscore_duplicate_is_dropped_and_nothing_is_lost():
     assert _prepare_result_json(result, {}, 8) == (None, None)
 
 
+def test_college_stores_lean_play_by_play_and_no_boxscore():
+    from services.game_payload import PBP_STORAGE_BY_LEVEL, _prepare_result_json
+
+    assert PBP_STORAGE_BY_LEVEL == {9: "full", 3: "lean"}
+    actions = [{"ID": 0, "Play_Events": [{"type": "home_run"}], "Runner_Moves": [],
+                "Interaction_Data": {"final_location": "Inside", "eff_pthrowpower": 60.0, "swing_prob": 0.5},
+                "At_Bat_Modifiers": {"x": 1}}]
+    box = {"result": {"id": 1}, "stats": {"batting": [{"hits": 2}], "playbyplay": actions}}
+    result = {"boxscore": box, "play_by_play": actions}
+
+    box_str, blob = _prepare_result_json(result, {}, 3)
+    assert box_str is None                                   # the box score comes from the line tables
+    stored = C.decode_pbp(None, blob, internal=True)[0]
+    assert "Interaction_Data" not in stored and "At_Bat_Modifiers" not in stored
+    # What the replay needs is kept, lifted out before the diagnostics are dropped.
+    assert stored["Viz"] == {"final_location": "Inside", "eff_pthrowpower": 60.0}
+    assert stored["Play_Events"] == [{"type": "home_run"}] and stored["Runner_Moves"] == []
+    assert C.decode_pbp(None, blob) == [{"ID": 0}]
+
+    # MLB is unchanged: everything kept, with a slim boxscore.
+    box9, blob9 = _prepare_result_json(result, {}, 9)
+    assert "playbyplay" not in json.loads(box9)["stats"]
+    assert "Interaction_Data" in C.decode_pbp(None, blob9, internal=True)[0]
+    # The minors store nothing.
+    for level in (4, 5, 6, 7, 8):
+        assert _prepare_result_json(result, {}, level) == (None, None)
+
+
+def test_real_game_lean_size():
+    """A lean college-style record of a real game is well under the full one."""
+    fixture = os.path.join(ROOT, "tests", "fixtures", "replay_game.pbz")
+    if not os.path.exists(fixture):
+        return
+    from services.game_payload import _PBP_LEAN_STRIP_KEYS, _trim_play_by_play
+
+    full = C.decode_blob(open(fixture, "rb").read())
+    lean = C.encode_pbp(_trim_play_by_play(full, _PBP_LEAN_STRIP_KEYS))
+    assert len(lean) < 0.6 * len(C.encode_pbp(full))
+    assert len(lean) < 32 * 1024
+    # And it still builds a replay with field tracks.
+    from services import replay_view as V
+    game = {"game_id": 1, "home": {"id": 6}, "away": {"id": 12}, "league_level": 3}
+    actions = C.decode_blob(lean)
+    view = V.build_view(actions, game, 1)
+    assert view["league"]["kind"] == "college"
+    assert any(b.get("field_tracks") for n in range(1, 12) for b in V.build_view(actions, game, n)["beats"])
+
+
 def test_pick_number_never_collides_while_numbers_remain():
     taken = set()
     for pid in range(1, 102):

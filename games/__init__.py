@@ -2212,6 +2212,25 @@ def get_game_boxscore(game_id: int):
                     home_errors += e
                 elif tn == away_abbrev:
                     away_errors += e
+        elif linescore:
+            # No boxscore JSON (college stores play-by-play without one):
+            # hits from the batting lines, errors from the fielding lines.
+            for r in bat_rows:
+                if int(r["team_id"]) == home_tid:
+                    home_hits += int(r["hits"] or 0)
+                elif int(r["team_id"]) == away_tid:
+                    away_hits += int(r["hits"] or 0)
+            try:
+                with engine.connect() as conn:
+                    for tid, errs in conn.execute(sa_text(
+                        "SELECT team_id, COALESCE(SUM(errors), 0) FROM game_fielding_lines "
+                        "WHERE game_id = :gid GROUP BY team_id"), {"gid": game_id}).all():
+                        if int(tid) == home_tid:
+                            home_errors = int(errs)
+                        elif int(tid) == away_tid:
+                            away_errors = int(errs)
+            except SQLAlchemyError:
+                current_app.logger.exception("boxscore: fielding-line errors lookup failed")
 
         if linescore:
             linescore["home"]["H"] = home_hits

@@ -1,6 +1,6 @@
 # Visual Game Replay: Plan
 
-Status: **Phases 0-5 built 2026-12-06, not yet deployed.** The renderer, whole-game playback and highlight reels run in a real browser. The interface handoff folder (end of phase 4) and phases 6-7 remain.
+Status: **Phases 0-5 and 7 built; deployed by the owner 2026-12-06.** The interface handoff folder is built (`docs/interface-handoff/replay-viewer/`). College play-by-play is on. Phase 6 (MP4 clips, Discord) is not started. The college switch, the handoff and the later viewer changes were made after that deployment and still need deploying.
 See section 14 for what was built, how to deploy it, and what the work found.
 
 Goal: let users watch simulated baseball games, in the way the volleyball sim
@@ -599,7 +599,44 @@ API changes that came with it (view version 2):
 - Later visual changes: the home logo is painted in centre field in the field
   view (not in front of the plate), and baselines start at the batter's box.
 
-Still to do in phase 4: the handoff folder for `simsn-interface-v2`.
+### Interface handoff (end of phase 4)
+
+`docs/interface-handoff/replay-viewer/`, laid out like the volleyball one and
+rebuilt by `npm run handoff` in `viewer/`:
+
+- `simbb-field-view.js` (one ES module, about 380 KB), `simbb-field-view.d.ts`
+  and `types/`.
+- `fonts/`: the three Barlow Condensed files and their licence.
+- `GameReplay.tsx`: a React component with highlights, condensed and full
+  modes, start-at-matchup, play, pause, scrub and speed. The build typechecks
+  it, strict, against the shipped declarations.
+- `README.md` for the interface team: setup, the three routes, which games
+  have a replay, the rules that keep it identical, troubleshooting.
+- `reference/`: one matchup's view, seven frames drawn on the server, and
+  `compare.html`. The build runs the comparison in a real browser: 0.8% to
+  1.5% of pixels differ, all of it antialiasing on the edges of text and
+  shapes. Under 2% counts as a match.
+
+The component is meant for a Replay tab on the game and box score page
+(`BaseballBoxScoreModal.tsx`), and can start at one matchup from a
+play-by-play row.
+
+### Phase 7: college play-by-play (on)
+
+- `PBP_STORAGE_BY_LEVEL` in `services/game_payload.py`: MLB stores the full
+  record and a slim boxscore; college (level 3) stores a lean record (the two
+  diagnostic blocks dropped, everything the replay needs kept) and no
+  boxscore JSON. The minors store nothing.
+- **Size:** 24.8 KB a college game, about 190 MB for a 7,750-game season,
+  cleared at archive. That is more than the 100 MB estimated in section 11,
+  because the engine's new replay fields were not in that sample.
+- The box score endpoint, for a game with play-by-play and no boxscore JSON,
+  takes hits from the batting lines and errors from the fielding lines. This
+  fallback has not been run against real line rows: the rehearsal copy holds
+  none.
+- College views carry the college league logo.
+- The bulk play-by-play export (`/games/export/play-by-play`) still filters to
+  MLB.
 
 ### Phase 5: whole-game playback and highlight reels
 

@@ -4,6 +4,9 @@
  * about the game: every position and number arrives finished.
  */
 
+/** The newest view payload version this renderer was built against (the API's REPLAY_VIEW_VERSION). */
+export const VIEW_VERSION_SUPPORTED = 2;
+
 export interface Team {
   id: number;
   abbrev: string | null;

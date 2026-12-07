@@ -8,6 +8,7 @@
  *   player.play();
  */
 export { RENDER_VERSION } from './theme.js';
+export { VIEW_VERSION_SUPPORTED } from './types.js';
 export { drawFrame, gameStateAt, prepare, type Prepared } from './frame.js';
 export { NO_ASSETS, type Assets } from './assets.js';
 export { loadAssets, loadFonts } from './assets-browser.js';

@@ -1,0 +1,77 @@
+{
+  "renderVersion": 2,
+  "viewVersion": 2,
+  "clipMs": 11356,
+  "frames": [
+    {
+      "t": 350,
+      "phase": "intro",
+      "file": "frame-00350.png"
+    },
+    {
+      "t": 1328,
+      "phase": "flight",
+      "file": "frame-01328.png"
+    },
+    {
+      "t": 1690,
+      "phase": "call",
+      "file": "frame-01690.png"
+    },
+    {
+      "t": 1454,
+      "phase": "flight",
+      "file": "frame-01454.png"
+    },
+    {
+      "t": 3983,
+      "phase": "field",
+      "file": "frame-03983.png"
+    },
+    {
+      "t": 7867,
+      "phase": "field",
+      "file": "frame-07867.png"
+    },
+    {
+      "t": 10906,
+      "phase": "field_hold",
+      "file": "frame-10906.png"
+    }
+  ],
+  "browserComparison": {
+    "browser": "chromium 158.0.4370.61",
+    "date": "2026-12-07",
+    "worstDifferingPercent": 1.473,
+    "frames": [
+      {
+        "file": "frame-00350.png",
+        "differingPercent": 1.296
+      },
+      {
+        "file": "frame-01328.png",
+        "differingPercent": 0.789
+      },
+      {
+        "file": "frame-01690.png",
+        "differingPercent": 1.113
+      },
+      {
+        "file": "frame-01454.png",
+        "differingPercent": 0.794
+      },
+      {
+        "file": "frame-03983.png",
+        "differingPercent": 0.794
+      },
+      {
+        "file": "frame-07867.png",
+        "differingPercent": 0.787
+      },
+      {
+        "file": "frame-10906.png",
+        "differingPercent": 1.473
+      }
+    ]
+  }
+}
