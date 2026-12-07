@@ -1394,8 +1394,421 @@ def extend_contract(conn, contract_id: int, org_id: int, years: int,
 # 2g. Trade Execution
 # ---------------------------------------------------------------------------
 
+TRADE_MESSAGE_MAX = 500
+
+
+def _trade_ids(values) -> List[int]:
+    """Player ids from a request body; anything that is not a whole number
+    is a malformed trade."""
+    try:
+        return [int(v) for v in (values or [])]
+    except (TypeError, ValueError):
+        raise ValueError("Player ids must be numbers")
+
+
+def trade_shape_problems(org_a: int, org_b: int, players_to_b: List[int],
+                         players_to_a: List[int], retention: Dict[str, Any] = None,
+                         cash_a_to_b: Any = 0) -> List[str]:
+    """What is wrong with a trade on its face, before any roster is read.
+    Pure. ``players_to_b`` leave org A; ``players_to_a`` leave org B."""
+    problems: List[str] = []
+    if int(org_a) == int(org_b):
+        problems.append("A club cannot trade with itself")
+    if not players_to_b and not players_to_a:
+        problems.append("Trade must include at least one player")
+    if len(set(players_to_b)) != len(players_to_b) or len(set(players_to_a)) != len(players_to_a):
+        problems.append("A player is listed twice")
+    if set(players_to_b) & set(players_to_a):
+        problems.append("A player cannot be on both sides of a trade")
+    sender = {**{int(p): int(org_b) for p in players_to_a},
+              **{int(p): int(org_a) for p in players_to_b}}
+    for key, info in (retention or {}).items():
+        try:
+            pid = int(key)
+        except (TypeError, ValueError):
+            problems.append("Salary retention names something that is not a player")
+            continue
+        if pid not in sender:
+            problems.append(f"Salary retention names player {pid}, who is not in the trade")
+            continue
+        try:
+            pct = float((info or {}).get("retention_pct", 0))
+        except (TypeError, ValueError):
+            problems.append(f"Salary retention for player {pid} is not a number")
+            continue
+        if not 0 <= pct <= 1:
+            problems.append(f"Salary retention for player {pid} must be between 0 and 100%")
+        retaining = (info or {}).get("retaining_org_id")
+        if retaining is not None and int(retaining) != sender[pid]:
+            problems.append(f"Only the club trading player {pid} away can retain his salary")
+    try:
+        Decimal(str(cash_a_to_b or 0))
+    except Exception:  # noqa: BLE001  (decimal raises its own family)
+        problems.append("Cash must be a number")
+    return problems
+
+
+def _trade_holders(conn, player_ids: List[int]) -> Dict[int, int]:
+    """The organisation holding each player's live contract."""
+    if not player_ids:
+        return {}
+    ids = ", ".join(str(int(p)) for p in set(player_ids))
+    return {int(r[0]): int(r[1]) for r in conn.execute(text(f"""
+        SELECT c.playerID, cts.orgID
+        FROM contracts c
+        JOIN contractDetails cd ON cd.contractID = c.id AND cd.year = c.current_year
+        JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id AND cts.isHolder = 1
+        WHERE c.isFinished = 0 AND c.playerID IN ({ids})
+    """)).all()}
+
+
+def trade_roster_problems(holders: Dict[int, int], org_a: int, org_b: int,
+                          players_to_b: List[int], players_to_a: List[int],
+                          names: Dict[int, str] = None) -> List[str]:
+    """Players a club is trading away but does not hold. Pure: ``holders``
+    comes from ``_trade_holders``."""
+    names = names or {}
+    problems = []
+    for sender, players in ((int(org_a), players_to_b), (int(org_b), players_to_a)):
+        for pid in players:
+            who = names.get(int(pid)) or f"Player {pid}"
+            holder = holders.get(int(pid))
+            if holder is None:
+                problems.append(f"{who} has no active contract")
+            elif holder != sender:
+                problems.append(f"{who} is no longer with the club trading him")
+    return problems
+
+
+def describe_trade_players(conn, player_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    """Who the players in a trade are, as they stand now: enough for a
+    proposal to be read without loading either club's roster. No ratings."""
+    if not player_ids:
+        return {}
+    ids = ", ".join(str(int(p)) for p in set(player_ids))
+    out: Dict[int, Dict[str, Any]] = {}
+    for r in conn.execute(text(f"""
+        SELECT p.id, p.firstName, p.lastName, p.ptype, p.age FROM simbbPlayers p
+        WHERE p.id IN ({ids})
+    """)).mappings().all():
+        out[int(r["id"])] = {
+            "player_id": int(r["id"]),
+            "name": f"{r['firstName']} {r['lastName']}".strip(),
+            "ptype": r["ptype"], "age": r["age"],
+            "listed_position": None, "level": None,
+            "holder_org_id": None, "holder_abbrev": None,
+            "salary": None, "years_remaining": None,
+            "holder_share": None, "holder_salary": None,
+        }
+    # The live contract: an extension that has not started yet is not it.
+    for r in conn.execute(text(f"""
+        SELECT c.playerID, c.current_level, c.years, c.current_year, cd.salary,
+               cts.orgID, cts.salary_share, o.org_abbrev
+        FROM contracts c
+        JOIN contractDetails cd ON cd.contractID = c.id AND cd.year = c.current_year
+        JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id AND cts.isHolder = 1
+        JOIN organizations o ON o.id = cts.orgID
+        WHERE c.isFinished = 0 AND c.playerID IN ({ids})
+        ORDER BY c.id DESC
+    """)).mappings().all():
+        row = out.get(int(r["playerID"]))
+        if row is None:
+            continue
+        row.update({
+            "level": int(r["current_level"]) if r["current_level"] is not None else None,
+            "holder_org_id": int(r["orgID"]), "holder_abbrev": r["org_abbrev"],
+            "salary": float(r["salary"]),
+            "years_remaining": int(r["years"]) - int(r["current_year"]) + 1,
+            # Less than 1 when clubs that traded him before still pay part.
+            "holder_share": float(r["salary_share"]),
+            "holder_salary": round(float(r["salary"]) * float(r["salary_share"]), 2),
+        })
+    try:
+        from services.listed_position import POSITION_DISPLAY
+        for pid, code in conn.execute(text(f"""
+            SELECT player_id, position_code FROM player_listed_position
+            WHERE player_id IN ({ids})
+        """)).all():
+            if int(pid) in out:
+                out[int(pid)]["listed_position"] = POSITION_DISPLAY.get(code, code)
+    except Exception as e:  # noqa: BLE001  (positions are a nicety, not the trade)
+        logger.warning("trade players: listed positions unavailable: %s", e)
+    return out
+
+
+# contractTeamShare.salary_share is DECIMAL(5,2): shares are kept in
+# hundredths, and every split is made so the parts still add to the whole.
+SHARE_STEP = Decimal("0.01")
+
+
+def split_holder_share(holder_share, retention_pct) -> tuple:
+    """Split what the club trading a player is paying into what it keeps
+    and what it passes on. ``retention_pct`` (0 to 1) is a share of what
+    that club pays NOW, not of the whole salary, so it means the same thing
+    however many times the player has been traded. Returns (kept, passed);
+    they always add back to ``holder_share`` exactly."""
+    held = Decimal(str(holder_share))
+    pct = Decimal(str(retention_pct or 0))
+    if not Decimal("0") <= pct <= Decimal("1"):
+        raise ValueError("Salary retention must be between 0 and 100%")
+    kept = (held * pct).quantize(SHARE_STEP)
+    kept = min(max(kept, Decimal("0")), held)
+    return kept, held - kept
+
+
+def plan_share_transfer(rows: List[Dict[str, Any]], from_org: int, to_org: int,
+                        retention_pct=0, released: bool = False) -> Dict[str, Any]:
+    """What moving one contract year from its holder to another club does to
+    that year's share rows. Pure: ``rows`` are the year's contractTeamShare
+    rows ({id, orgID, salary_share, isHolder}), every club's.
+
+    The holder's row stops being the holder and keeps its retained part. The
+    rest goes to the receiving club: onto a row it already has for this year
+    (a share it retained in an earlier trade) or onto a new one. Shares other
+    clubs retained before are not touched, so the year still adds up.
+
+    ``released`` is for a waiver claim: the club that released the player
+    is no longer his holder but still pays its share, and that share is
+    what the claiming club takes.
+
+    Returns {"holder": {id, share, old_share, old_isHolder}, "receiver":
+    {id or None, share, old_share, old_isHolder}}."""
+    theirs = [r for r in rows if int(r["orgID"]) == int(from_org)]
+    holders = [r for r in theirs if int(r["isHolder"]) == 1]
+    if released and not holders and theirs:
+        # The share it is still paying: its largest, should it have several.
+        holders = [max(theirs, key=lambda r: (Decimal(str(r["salary_share"])), -r["id"]))]
+    if len(holders) != 1:
+        raise ValueError(
+            f"Club {from_org} does not hold this contract year" if not holders
+            else f"Club {from_org} holds this contract year more than once")
+    holder = holders[0]
+    kept, passed = split_holder_share(holder["salary_share"], retention_pct)
+    plan = {
+        "holder": {"id": holder["id"], "share": kept,
+                   "old_share": Decimal(str(holder["salary_share"])),
+                   "old_isHolder": int(holder["isHolder"])},
+        "receiver": {"id": None, "share": passed, "old_share": None, "old_isHolder": None},
+    }
+    existing = [r for r in rows if int(r["orgID"]) == int(to_org) and r["id"] != holder["id"]]
+    if existing:
+        # One row per club and year: lowest id, should old data hold several.
+        mine = min(existing, key=lambda r: r["id"])
+        old = Decimal(str(mine["salary_share"]))
+        plan["receiver"] = {"id": mine["id"], "share": old + passed,
+                            "old_share": old, "old_isHolder": int(mine["isHolder"])}
+    return plan
+
+
+def transfer_contract_shares(conn, detail_ids: List[int], from_org: int, to_org: int,
+                             retention_pct=0, player_id: int = None,
+                             released: bool = False) -> List[Dict[str, Any]]:
+    """Move the given contract years from the club holding them to another,
+    with the holder keeping ``retention_pct`` of what it pays. Used by trades
+    and by waiver claims. Returns what a rollback needs to undo it."""
+    if not detail_ids:
+        return []
+    t = _tables_from_conn(conn)
+    shares_tbl = t["shares"]
+    by_detail: Dict[int, List[Dict[str, Any]]] = {}
+    for r in conn.execute(
+        select(shares_tbl.c.id, shares_tbl.c.contractDetailsID, shares_tbl.c.orgID,
+               shares_tbl.c.salary_share, shares_tbl.c.isHolder)
+        .where(shares_tbl.c.contractDetailsID.in_(detail_ids))
+    ).mappings().all():
+        by_detail.setdefault(int(r["contractDetailsID"]), []).append(dict(r))
+
+    mutations = []
+    for detail_id in detail_ids:
+        rows = by_detail.get(int(detail_id), [])
+        created_holder_id = None
+        if not rows:
+            # A year nobody has a row for is the holder's in full: write that
+            # down first, so the split below has something to split.
+            created_holder_id = conn.execute(shares_tbl.insert().values(
+                contractDetailsID=detail_id, orgID=from_org, isHolder=1,
+                salary_share=Decimal("1.00"),
+            )).lastrowid
+            rows = [{"id": created_holder_id, "orgID": from_org,
+                     "salary_share": Decimal("1.00"), "isHolder": 1}]
+        plan = plan_share_transfer(rows, from_org, to_org, retention_pct, released=released)
+        holder, receiver = plan["holder"], plan["receiver"]
+        conn.execute(update(shares_tbl).where(shares_tbl.c.id == holder["id"])
+                     .values(isHolder=0, salary_share=holder["share"]))
+        new_share_id = None
+        if receiver["id"] is None:
+            new_share_id = conn.execute(shares_tbl.insert().values(
+                contractDetailsID=detail_id, orgID=to_org, isHolder=1,
+                salary_share=receiver["share"],
+            )).lastrowid
+        else:
+            conn.execute(update(shares_tbl).where(shares_tbl.c.id == receiver["id"])
+                         .values(isHolder=1, salary_share=receiver["share"]))
+        mutations.append({
+            "detail_id": int(detail_id), "player_id": player_id,
+            "old_org": int(from_org), "new_org": int(to_org),
+            # What the holder's row was, by id: undone exactly on rollback.
+            "old_share_id": int(holder["id"]),
+            "old_salary_share": float(holder["old_share"]),
+            "old_isHolder": holder["old_isHolder"],
+            "new_share_id": new_share_id,
+            # Set when the receiving club already had a row for this year.
+            "merged_share_id": receiver["id"],
+            "merged_old_salary_share": (float(receiver["old_share"])
+                                        if receiver["old_share"] is not None else None),
+            "merged_old_isHolder": receiver["old_isHolder"],
+            "created_holder_share_id": created_holder_id,
+        })
+    return mutations
+
+
+def contract_share_report(conn, player_id: int) -> Dict[str, Any]:
+    """Who pays what of a player's live contracts, year by year: every club
+    with a share, the dollars that share is, and whether each year adds up to
+    the whole salary. For checking a player traded several times."""
+    rows = conn.execute(text("""
+        SELECT c.id AS contract_id, c.years, c.current_year, c.isExtension,
+               cd.id AS detail_id, cd.year, cd.salary,
+               cts.id AS share_id, cts.orgID, cts.salary_share, cts.isHolder,
+               o.org_abbrev
+        FROM contracts c
+        JOIN contractDetails cd ON cd.contractID = c.id
+        LEFT JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id
+        LEFT JOIN organizations o ON o.id = cts.orgID
+        WHERE c.playerID = :pid AND c.isFinished = 0
+        ORDER BY c.id, cd.year, cts.isHolder DESC, cts.id
+    """), {"pid": int(player_id)}).mappings().all()
+    contracts: Dict[int, Dict[str, Any]] = {}
+    for r in rows:
+        contract = contracts.setdefault(int(r["contract_id"]), {
+            "contract_id": int(r["contract_id"]), "years": int(r["years"]),
+            "current_year": int(r["current_year"]),
+            "is_extension": bool(r["isExtension"]), "seasons": {},
+        })
+        season = contract["seasons"].setdefault(int(r["year"]), {
+            "year": int(r["year"]), "detail_id": int(r["detail_id"]),
+            "salary": float(r["salary"]), "past": int(r["year"]) < int(r["current_year"]),
+            "shares": [],
+        })
+        if r["share_id"] is not None:
+            share = Decimal(str(r["salary_share"]))
+            season["shares"].append({
+                "org_id": int(r["orgID"]), "org_abbrev": r["org_abbrev"],
+                "is_holder": bool(r["isHolder"]), "share": float(share),
+                "amount": float((Decimal(str(r["salary"])) * share).quantize(Decimal("0.01"))),
+            })
+    balanced = True
+    out = []
+    for contract in contracts.values():
+        seasons = []
+        for season in sorted(contract["seasons"].values(), key=lambda x: x["year"]):
+            total = sum(Decimal(str(x["share"])) for x in season["shares"])
+            season["total_share"] = float(total)
+            season["holders"] = sum(1 for x in season["shares"] if x["is_holder"])
+            # A year with no rows is the holder's in full; a released player's
+            # years have no holder but must still add up.
+            season["balanced"] = (not season["shares"]) or (total == Decimal("1") and season["holders"] <= 1)
+            if not season["past"] and not season["balanced"]:
+                balanced = False
+            seasons.append(season)
+        contract["seasons"] = seasons
+        out.append(contract)
+    return {"player_id": int(player_id), "balanced": balanced, "contracts": out}
+
+
+def audit_contract_shares(conn, limit: int = 200) -> Dict[str, Any]:
+    """Live contract years, this one and later, whose shares do not add to
+    the whole salary or that have more than one holder."""
+    rows = conn.execute(text("""
+        SELECT c.playerID, p.firstName, p.lastName, c.id AS contract_id, cd.year,
+               SUM(cts.salary_share) AS total_share, SUM(cts.isHolder) AS holders
+        FROM contracts c
+        JOIN simbbPlayers p ON p.id = c.playerID
+        JOIN contractDetails cd ON cd.contractID = c.id AND cd.year >= c.current_year
+        JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id
+        WHERE c.isFinished = 0
+        GROUP BY c.playerID, p.firstName, p.lastName, c.id, cd.year
+        HAVING SUM(cts.salary_share) <> 1 OR SUM(cts.isHolder) > 1
+        ORDER BY c.playerID, c.id, cd.year
+        LIMIT :limit
+    """), {"limit": int(limit)}).mappings().all()
+    return {"count": len(rows), "years": [{
+        "player_id": int(r["playerID"]),
+        "player_name": f"{r['firstName']} {r['lastName']}".strip(),
+        "contract_id": int(r["contract_id"]), "year": int(r["year"]),
+        "total_share": float(r["total_share"]), "holders": int(r["holders"]),
+    } for r in rows]}
+
+
+def trade_payroll_relief(pieces_out: List[Dict[str, Any]],
+                         pieces_in: List[Dict[str, Any]]) -> Decimal:
+    """What a trade takes off a club's payroll this season: the salary it
+    stops paying on the players it sends, less what it takes on. Each piece
+    is {"paying": what the club trading him pays now, "retention": 0 to 1}.
+    Negative when the club takes on more than it sheds. Pure."""
+    def moved(pieces):
+        total = Decimal("0")
+        for piece in pieces:
+            _kept, passed = split_holder_share(Decimal("1"), piece.get("retention") or 0)
+            total += Decimal(str(piece.get("paying") or 0)) * passed
+        return total
+    return moved(pieces_out) - moved(pieces_in)
+
+
+def trade_cash_problems(cash_paid, relief, cash_on_hand, who: str = "The club") -> List[str]:
+    """A club may pay cash in a trade when the trade still leaves it ahead
+    this season (the salary it sheds covers the cash), or when it has the
+    cash to pay. A club in debt can therefore send cash with a contract it
+    is unloading, but cannot buy players with money it does not have. Pure."""
+    paid = Decimal(str(cash_paid or 0))
+    if paid <= 0:
+        return []
+    if paid <= Decimal(str(relief or 0)) or paid <= Decimal(str(cash_on_hand or 0)):
+        return []
+    return [f"{who} cannot pay ${paid:,.0f} in cash: it is more than the "
+            f"${max(Decimal('0'), Decimal(str(relief or 0))):,.0f} in salary the trade takes off "
+            f"its books this season, and more than the cash it has"]
+
+
+def validate_trade(conn, org_a: int, org_b: int, trade: Dict[str, Any],
+                   mlb_only: bool = False, league_year_id: int = None) -> None:
+    """Refuse a trade that is malformed, that moves a player his club does
+    not hold, or whose cash the paying club cannot justify. Raises
+    ValueError naming every problem. The cash rule needs ``league_year_id``."""
+    players_to_b = _trade_ids(trade.get("players_to_b"))
+    players_to_a = _trade_ids(trade.get("players_to_a"))
+    problems = trade_shape_problems(org_a, org_b, players_to_b, players_to_a,
+                                    trade.get("salary_retention"), trade.get("cash_a_to_b", 0))
+    if mlb_only:
+        from services.org_constants import MLB_ORG_MIN, MLB_ORG_MAX
+        if not all(MLB_ORG_MIN <= int(o) <= MLB_ORG_MAX for o in (org_a, org_b)):
+            problems.append("Only MLB organizations can propose trades")
+    if not problems:
+        everyone = players_to_b + players_to_a
+        described = describe_trade_players(conn, everyone)
+        names = {pid: d["name"] for pid, d in described.items()}
+        problems = trade_roster_problems(_trade_holders(conn, everyone), org_a, org_b,
+                                         players_to_b, players_to_a, names)
+        cash = Decimal(str(trade.get("cash_a_to_b", 0) or 0))
+        if not problems and cash != 0 and league_year_id:
+            retention = {str(k): v for k, v in (trade.get("salary_retention") or {}).items()}
+            def pieces(ids):
+                return [{"paying": (described.get(pid) or {}).get("holder_salary") or 0,
+                         "retention": (retention.get(str(pid)) or {}).get("retention_pct", 0)}
+                        for pid in ids]
+            relief_a = trade_payroll_relief(pieces(players_to_b), pieces(players_to_a))
+            payer, relief = (org_a, relief_a) if cash > 0 else (org_b, -relief_a)
+            abbrev = conn.execute(text("SELECT org_abbrev FROM organizations WHERE id = :o"),
+                                  {"o": int(payer)}).scalar()
+            problems = trade_cash_problems(abs(cash), relief,
+                                           _get_signing_budget(conn, int(payer), int(league_year_id)),
+                                           abbrev or f"Club {payer}")
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
 def execute_trade(conn, trade_details: Dict[str, Any], league_year_id: int,
-                  game_week_id: int, executed_by: str = None) -> Dict[str, Any]:
+                  game_week_id: Optional[int], executed_by: str = None) -> Dict[str, Any]:
     """
     Execute a trade between two orgs.
 
@@ -1415,10 +1828,14 @@ def execute_trade(conn, trade_details: Dict[str, Any], league_year_id: int,
 
     org_a = trade_details["org_a_id"]
     org_b = trade_details["org_b_id"]
-    players_to_b = trade_details.get("players_to_b", [])
-    players_to_a = trade_details.get("players_to_a", [])
-    retention_map = trade_details.get("salary_retention", {})
-    cash_a_to_b = Decimal(str(trade_details.get("cash_a_to_b", 0)))
+    # A player his club no longer holds would otherwise end up with two
+    # holders: check again here, however long ago the trade was agreed.
+    validate_trade(conn, org_a, org_b, trade_details, league_year_id=league_year_id)
+    players_to_b = _trade_ids(trade_details.get("players_to_b"))
+    players_to_a = _trade_ids(trade_details.get("players_to_a"))
+    # Keys arrive as strings from JSON and as numbers from Python callers.
+    retention_map = {str(k): v for k, v in (trade_details.get("salary_retention") or {}).items()}
+    cash_a_to_b = Decimal(str(trade_details.get("cash_a_to_b", 0) or 0))
 
     ly_row = conn.execute(
         select(ly.c.league_year).where(ly.c.id == league_year_id)
@@ -1476,72 +1893,14 @@ def execute_trade(conn, trade_details: Dict[str, Any], league_year_id: int,
             )
             all_detail_ids.append(m["id"])
 
-    # 3) All existing shares for those details (from either org)
-    both_orgs = [org_a, org_b]
-    all_shares_rows = conn.execute(
-        select(
-            shares_tbl.c.contractDetailsID,
-            shares_tbl.c.orgID,
-            shares_tbl.c.salary_share,
-            shares_tbl.c.isHolder,
-        )
-        .where(and_(
-            shares_tbl.c.contractDetailsID.in_(all_detail_ids),
-            shares_tbl.c.orgID.in_(both_orgs),
-        ))
-    ).all() if all_detail_ids else []
-
-    # Build {(detail_id, org_id): {salary_share, isHolder}}
-    shares_lookup: Dict[tuple, dict] = {}
-    for r in all_shares_rows:
-        m = r._mapping
-        shares_lookup[(m["contractDetailsID"], m["orgID"])] = {
-            "salary_share": float(m["salary_share"]),
-            "isHolder": int(m["isHolder"]),
-        }
-
-    # -- Apply moves using pre-fetched data --------------------------------
+    # -- Apply moves --------------------------------------------------------
     def _move_player(player_id: int, from_org: int, to_org: int):
-        retention_info = retention_map.get(str(player_id), {})
-        retention_pct = Decimal(str(retention_info.get("retention_pct", 0)))
-        new_share_val = Decimal("1.00") - retention_pct
-
-        for pc in contracts_by_player[player_id]:
-            for fd in details_by_contract.get(pc["id"], []):
-                detail_id = fd["id"]
-                old = shares_lookup.get((detail_id, from_org))
-                old_salary_share = old["salary_share"] if old else 1.0
-                old_is_holder = old["isHolder"] if old else 1
-
-                # Update old org share: isHolder=0, salary_share=retention_pct
-                conn.execute(
-                    update(shares_tbl)
-                    .where(and_(
-                        shares_tbl.c.contractDetailsID == detail_id,
-                        shares_tbl.c.orgID == from_org,
-                    ))
-                    .values(isHolder=0, salary_share=retention_pct)
-                )
-
-                # Insert new org share
-                new_share_result = conn.execute(
-                    shares_tbl.insert().values(
-                        contractDetailsID=detail_id,
-                        orgID=to_org,
-                        isHolder=1,
-                        salary_share=new_share_val,
-                    )
-                )
-
-                share_mutations.append({
-                    "detail_id": detail_id,
-                    "player_id": player_id,
-                    "old_org": from_org,
-                    "new_org": to_org,
-                    "old_salary_share": old_salary_share,
-                    "old_isHolder": old_is_holder,
-                    "new_share_id": new_share_result.lastrowid,
-                })
+        retention_info = retention_map.get(str(player_id)) or {}
+        retention_pct = Decimal(str(retention_info.get("retention_pct", 0) or 0))
+        detail_ids = [fd["id"] for pc in contracts_by_player[player_id]
+                      for fd in details_by_contract.get(pc["id"], [])]
+        share_mutations.extend(transfer_contract_shares(
+            conn, detail_ids, from_org, to_org, retention_pct, player_id=player_id))
 
     # Move players A→B
     for pid in players_to_b:
@@ -1615,7 +1974,13 @@ def execute_trade(conn, trade_details: Dict[str, Any], league_year_id: int,
 def create_trade_proposal(conn, proposing_org_id: int, receiving_org_id: int,
                           league_year_id: int,
                           proposal: Dict[str, Any]) -> Dict[str, Any]:
-    """Create a new trade proposal."""
+    """Create a new trade proposal. Refused if it is malformed or names a
+    player the club trading him does not hold."""
+    validate_trade(conn, proposing_org_id, receiving_org_id, proposal, mlb_only=True,
+                   league_year_id=league_year_id)
+    message = proposal.get("message")
+    if message is not None:
+        proposal = {**proposal, "message": str(message).strip()[:TRADE_MESSAGE_MAX] or None}
     t = _tables_from_conn(conn)
     result = conn.execute(
         t["trade_proposals"].insert().values(
@@ -1667,7 +2032,40 @@ def get_trade_proposals(conn, org_id: int = None,
         if isinstance(d.get("proposal"), str):
             d["proposal"] = json.loads(d["proposal"])
         results.append(d)
+    _describe_proposals(conn, results)
     return {"proposals": results, "total": total, "limit": limit, "offset": offset}
+
+
+_OPEN_TRADE_STATUSES = ("proposed", "counterparty_accepted")
+
+
+def _describe_proposals(conn, proposals: List[Dict[str, Any]]) -> None:
+    """Add to each proposal who its players and clubs are, and, while it can
+    still go through, anything that would now stop it."""
+    if not proposals:
+        return
+    everyone: List[int] = []
+    for d in proposals:
+        body = d.get("proposal") or {}
+        everyone += [int(p) for p in (body.get("players_to_b") or []) + (body.get("players_to_a") or [])]
+    described = describe_trade_players(conn, everyone)
+    org_ids = {int(d[k]) for d in proposals for k in ("proposing_org_id", "receiving_org_id")}
+    abbrevs = {int(r[0]): r[1] for r in conn.execute(text(
+        f"SELECT id, org_abbrev FROM organizations WHERE id IN ({', '.join(str(o) for o in org_ids)})"
+    )).all()}
+    holders = {pid: info["holder_org_id"] for pid, info in described.items()
+               if info["holder_org_id"] is not None}
+    names = {pid: info["name"] for pid, info in described.items()}
+    for d in proposals:
+        body = d.get("proposal") or {}
+        to_b = [int(p) for p in body.get("players_to_b") or []]
+        to_a = [int(p) for p in body.get("players_to_a") or []]
+        d["proposing_org_abbrev"] = abbrevs.get(int(d["proposing_org_id"]))
+        d["receiving_org_abbrev"] = abbrevs.get(int(d["receiving_org_id"]))
+        d["players"] = {str(pid): described[pid] for pid in to_b + to_a if pid in described}
+        d["problems"] = (trade_roster_problems(holders, d["proposing_org_id"], d["receiving_org_id"],
+                                               to_b, to_a, names)
+                         if d.get("status") in _OPEN_TRADE_STATUSES else [])
 
 
 def get_trade_proposal(conn, proposal_id: int) -> Dict[str, Any]:
@@ -1682,7 +2080,20 @@ def get_trade_proposal(conn, proposal_id: int) -> Dict[str, Any]:
     d = dict(row._mapping)
     if isinstance(d.get("proposal"), str):
         d["proposal"] = json.loads(d["proposal"])
+    _describe_proposals(conn, [d])
     return d
+
+
+def trade_parties(conn, proposal_id: int) -> Dict[str, int]:
+    """The two clubs of a proposal, for checking who is acting on it."""
+    t = _tables_from_conn(conn)
+    tp = t["trade_proposals"]
+    row = conn.execute(
+        select(tp.c.proposing_org_id, tp.c.receiving_org_id).where(tp.c.id == proposal_id)
+    ).first()
+    if not row:
+        raise ValueError(f"Trade proposal {proposal_id} not found")
+    return {"proposing_org_id": int(row[0]), "receiving_org_id": int(row[1])}
 
 
 def _update_proposal_status(conn, proposal_id: int, new_status: str,
@@ -1721,6 +2132,20 @@ def _update_proposal_status(conn, proposal_id: int, new_status: str,
 
 def accept_trade_proposal(conn, proposal_id: int,
                           note: str = None) -> Dict[str, Any]:
+    # A proposal can sit for weeks: do not accept one that can no longer
+    # happen as written.
+    t = _tables_from_conn(conn)
+    tp = t["trade_proposals"]
+    row = conn.execute(select(tp).where(tp.c.id == proposal_id)).first()
+    if not row:
+        raise ValueError(f"Trade proposal {proposal_id} not found")
+    current = dict(row._mapping)
+    if current["status"] == "proposed":
+        body = current["proposal"]
+        if isinstance(body, str):
+            body = json.loads(body)
+        validate_trade(conn, current["proposing_org_id"], current["receiving_org_id"], body,
+                       league_year_id=current["league_year_id"])
     return _update_proposal_status(
         conn, proposal_id, "counterparty_accepted",
         valid_from=["proposed"],
@@ -1754,7 +2179,7 @@ def admin_reject_trade(conn, proposal_id: int,
 
 
 def admin_approve_trade(conn, proposal_id: int, league_year_id: int,
-                        game_week_id: int, note: str = None,
+                        game_week_id: Optional[int], note: str = None,
                         executed_by: str = None) -> Dict[str, Any]:
     """Admin approves a trade proposal → auto-executes it."""
     t = _tables_from_conn(conn)
@@ -2105,18 +2530,37 @@ def rollback_transaction(conn, transaction_id: int,
 
     elif tx_type == "trade":
         # Reverse share mutations
-        for mut in details.get("share_mutations", []):
+        # Newest first, so a year touched twice unwinds in order.
+        for mut in reversed(details.get("share_mutations", [])):
             new_share_id = mut.get("new_share_id")
             if new_share_id:
                 conn.execute(
                     shares.delete().where(shares.c.id == new_share_id)
                 )
+            if mut.get("created_holder_share_id"):
+                # The holder had no row before the trade; it has none again.
+                conn.execute(
+                    shares.delete().where(shares.c.id == mut["created_holder_share_id"])
+                )
+                continue
+            if mut.get("merged_share_id"):
+                # The receiving club already had a row for this year: put it
+                # back to the share it retained before.
+                conn.execute(
+                    update(shares)
+                    .where(shares.c.id == mut["merged_share_id"])
+                    .values(
+                        isHolder=mut["merged_old_isHolder"],
+                        salary_share=Decimal(str(mut["merged_old_salary_share"])),
+                    )
+                )
+            # Trades since 2026-12 name the holder's row; older ones the club.
+            holder_row = (shares.c.id == mut["old_share_id"] if mut.get("old_share_id")
+                          else and_(shares.c.contractDetailsID == mut["detail_id"],
+                                    shares.c.orgID == mut["old_org"]))
             conn.execute(
                 update(shares)
-                .where(and_(
-                    shares.c.contractDetailsID == mut["detail_id"],
-                    shares.c.orgID == mut["old_org"],
-                ))
+                .where(holder_row)
                 .values(
                     isHolder=mut["old_isHolder"],
                     salary_share=Decimal(str(mut["old_salary_share"])),

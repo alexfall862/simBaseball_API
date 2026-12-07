@@ -4,6 +4,26 @@ This document covers the admin endpoints and workflows the frontend admin panel 
 
 All endpoints are under `/api/v1`. Trade endpoints are prefixed `/transactions/trade/`. Roster/payroll helpers are at `/transactions/roster/` and `/transactions/payroll-projection/`.
 
+> **Updated 2026-12-07.**
+> - **A trade is checked three times:** when it is proposed, when the other club accepts, and when it is executed (approval or direct execution). It is refused with a 400 naming every problem if the two clubs are the same, no player is in it, a player is listed twice or on both sides, a player is not held by the club trading him, or salary retention is outside 0 to 100%, names a player not in the trade, or names a club other than the one trading him away. Before this a stale proposal could be executed and leave a player with two holders.
+> - **Only MLB organizations (1 to 30) can propose.** Direct execution is not limited.
+> - **Proposals describe themselves.** Every proposal in a list or detail response now carries `proposing_org_abbrev`, `receiving_org_abbrev`, `players` (keyed by player id: `name`, `ptype`, `age`, `listed_position`, `level`, `holder_org_id`, `holder_abbrev`, `salary`, `years_remaining`; no ratings) and `problems` (while it is `proposed` or `counterparty_accepted`: what would now stop it; otherwise empty).
+> - **Message.** `proposal.message` (at most 500 characters) is a note from the proposing club, kept with the proposal.
+> - **Who may act.** Proposing is checked against the proposing club's token; accepting and rejecting against the receiving club's; cancelling against either. As elsewhere this only refuses a request when `ORG_TOKEN_MODE=enforce`.
+> - **Offseason.** `admin-approve` and `execute` no longer need `game_week_id` in the offseason, which has no game week. In season it is still required.
+> - **Not changed, and worth knowing:** `GET /transactions/trade/proposals` still lists every club's pending proposals to any caller, and `admin-approve`, `admin-reject` and `execute` are not in the admin route guard. The interface's admin trades panel calls them without admin credentials, so guarding them would break it until it sends some.
+
+> **Salary shares and cash (2026-12-07).**
+> - **Retention is a share of what the trading club pays now**, not of the whole salary. The club keeps that part and passes on the rest; shares other clubs retained in earlier trades are not touched. So a year's shares always add to the whole salary however many times a player is traded. For a first trade nothing changes: retaining 25% still leaves the old club 25% and the new one 75%.
+>   - Example: A trades to B keeping 50%; B trades to C keeping 50%. A pays 50%, B 25%, C 25%.
+>   - A player traded back to a club still paying part of him has the two parts joined in one row.
+>   - Shares are stored in hundredths (`salary_share DECIMAL(5,2)`); a split is rounded so its two parts still add back exactly.
+> - **Waiver claims** take over what the releasing club was paying, instead of 100%, so an earlier retained share is not paid twice.
+> - **Rollback** of a trade made from now on restores the exact rows; trades logged before this keep rolling back the old way.
+> - **Cash.** A club may pay cash in a trade when the cash is no more than the salary the trade takes off its books this season (what it sheds less what it takes on, after retention), **or** when it has that much cash on hand. So a club in debt can send $5M with a $10M contract, but cannot pay cash for a player it is taking on. Checked at propose, accept and execute; the refusal names the club and the amounts.
+> - **Proposal players** also carry `holder_share` and `holder_salary`: what the club holding the player pays of this season's salary.
+> - **Reports.** `GET /transactions/contract-shares/<player_id>`: every live contract year with each club's share, dollars and whether the year adds up (`balanced`). `GET /transactions/contract-shares/audit`: every live year, this one and later, whose shares do not add to 100% or that has more than one holder; empty when all is well.
+
 ---
 
 ## Table of Contents

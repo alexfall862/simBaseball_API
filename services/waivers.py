@@ -496,24 +496,13 @@ def _transfer_contract(
         ))
     ).all()
 
-    for fd in future_details:
-        detail_id = fd._mapping["id"]
-
-        # Old org: isHolder=0, salary_share=0 (full transfer)
-        conn.execute(
-            update(shares).where(and_(
-                shares.c.contractDetailsID == detail_id,
-                shares.c.orgID == from_org_id,
-            )).values(isHolder=0, salary_share=Decimal("0"))
-        )
-
-        # New org: create share with isHolder=1, salary_share=1.0
-        conn.execute(shares.insert().values(
-            contractDetailsID=detail_id,
-            orgID=to_org_id,
-            isHolder=1,
-            salary_share=Decimal("1.00"),
-        ))
+    # The claiming club takes on what the releasing club was paying, no more:
+    # a share an earlier club retained in a trade stays that club's.
+    from services.transactions import transfer_contract_shares
+    transfer_contract_shares(
+        conn, [fd._mapping["id"] for fd in future_details],
+        from_org_id, to_org_id, retention_pct=0, released=True,
+    )
 
 
 # ── Demand generation for non-FA tiers ───────────────────────────────

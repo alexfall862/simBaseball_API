@@ -441,6 +441,69 @@ def api_extend():
 
 
 # -----------------------------------------------------------------------
+# Contract shares — who pays what of a contract
+# -----------------------------------------------------------------------
+
+@transactions_bp.get("/transactions/contract-shares/audit")
+def api_contract_shares_audit():
+    """Live contract years whose shares do not add up. Empty when all is well."""
+    from services.transactions import audit_contract_shares
+    try:
+        with get_engine().connect() as conn:
+            return jsonify(audit_contract_shares(
+                conn, limit=min(request.args.get("limit", 200, type=int), 1000))), 200
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+@transactions_bp.get("/transactions/contract-shares/<int:player_id>")
+def api_contract_shares(player_id: int):
+    """Every club's share of a player's live contracts, year by year."""
+    from services.transactions import contract_share_report
+    try:
+        with get_engine().connect() as conn:
+            return jsonify(contract_share_report(conn, player_id)), 200
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+# -----------------------------------------------------------------------
+# Trade — who may act
+# -----------------------------------------------------------------------
+
+def _is_offseason(conn) -> bool:
+    from services.league_calendar import is_offseason
+    return is_offseason(conn)
+
+
+def _club_denied(org_id):
+    """None when the request may act for ``org_id`` (club token, as free
+    agency offers are checked), else the response to return."""
+    from services.org_auth import check_org_request
+    return check_org_request(org_id)
+
+
+def _party_denied(proposal_id: int, roles):
+    """None when the request comes from one of the proposal's clubs in
+    ``roles`` (or an admin), else the response to return. With the club
+    token switched off every request passes, as elsewhere."""
+    from services.transactions import trade_parties
+    try:
+        with get_engine().connect() as conn:
+            parties = trade_parties(conn, proposal_id)
+    except ValueError as e:
+        return jsonify(error="not_found", message=str(e)), 404
+    except SQLAlchemyError:
+        return jsonify(error="db_error", message="Database error"), 500
+    denied = None
+    for role in roles:
+        denied = _club_denied(parties[role])
+        if denied is None:
+            return None
+    return denied
+
+
+# -----------------------------------------------------------------------
 # Trade — Admin Direct Execute
 # -----------------------------------------------------------------------
 
@@ -451,9 +514,8 @@ def api_trade_execute():
         return err
     lyid = _league_year_id_from_body(body)
     gwid = body.get("game_week_id") or request.args.get("game_week_id", type=int)
-    if not lyid or not gwid:
-        return jsonify(error="missing_fields",
-                       fields=["league_year_id", "game_week_id"]), 400
+    if not lyid:
+        return jsonify(error="missing_fields", fields=["league_year_id"]), 400
     try:
         trade_details = {
             "org_a_id": int(body["org_a_id"]),
@@ -465,10 +527,12 @@ def api_trade_execute():
         }
         engine = get_engine()
         with engine.begin() as conn:
+            if not gwid and not _is_offseason(conn):
+                return jsonify(error="missing_fields", fields=["game_week_id"]), 400
             result = execute_trade(
                 conn, trade_details,
                 league_year_id=int(lyid),
-                game_week_id=int(gwid),
+                game_week_id=int(gwid) if gwid else None,
                 executed_by=body.get("executed_by"),
             )
         return jsonify(result), 200
@@ -490,6 +554,11 @@ def api_trade_propose():
     lyid = _league_year_id_from_body(body)
     if not lyid:
         return jsonify(error="missing_fields", fields=["league_year_id"]), 400
+    if not isinstance(body["proposal"], dict):
+        return jsonify(error="validation", message="proposal must be an object"), 400
+    denied = _club_denied(body["proposing_org_id"])
+    if denied:
+        return denied
     try:
         engine = get_engine()
         with engine.begin() as conn:
@@ -541,6 +610,9 @@ def api_trade_proposal_detail(proposal_id: int):
 @transactions_bp.put("/transactions/trade/proposals/<int:proposal_id>/accept")
 def api_trade_accept(proposal_id: int):
     body = request.get_json(silent=True) or {}
+    denied = _party_denied(proposal_id, ("receiving_org_id",))
+    if denied:
+        return denied
     try:
         engine = get_engine()
         with engine.begin() as conn:
@@ -555,6 +627,9 @@ def api_trade_accept(proposal_id: int):
 @transactions_bp.put("/transactions/trade/proposals/<int:proposal_id>/reject")
 def api_trade_reject(proposal_id: int):
     body = request.get_json(silent=True) or {}
+    denied = _party_denied(proposal_id, ("receiving_org_id",))
+    if denied:
+        return denied
     try:
         engine = get_engine()
         with engine.begin() as conn:
@@ -571,16 +646,18 @@ def api_trade_admin_approve(proposal_id: int):
     body = request.get_json(silent=True) or {}
     lyid = _league_year_id_from_body(body)
     gwid = body.get("game_week_id") or request.args.get("game_week_id", type=int)
-    if not lyid or not gwid:
-        return jsonify(error="missing_fields",
-                       fields=["league_year_id", "game_week_id"]), 400
+    if not lyid:
+        return jsonify(error="missing_fields", fields=["league_year_id"]), 400
     try:
         engine = get_engine()
         with engine.begin() as conn:
+            # The offseason has no game week; in season one is still required.
+            if not gwid and not _is_offseason(conn):
+                return jsonify(error="missing_fields", fields=["game_week_id"]), 400
             result = admin_approve_trade(
                 conn, proposal_id,
                 league_year_id=int(lyid),
-                game_week_id=int(gwid),
+                game_week_id=int(gwid) if gwid else None,
                 note=body.get("note"),
                 executed_by=body.get("executed_by"),
             )
@@ -607,6 +684,10 @@ def api_trade_admin_reject(proposal_id: int):
 
 @transactions_bp.put("/transactions/trade/proposals/<int:proposal_id>/cancel")
 def api_trade_cancel(proposal_id: int):
+    # Either club may call a trade off until the commissioner has acted.
+    denied = _party_denied(proposal_id, ("proposing_org_id", "receiving_org_id"))
+    if denied:
+        return denied
     try:
         engine = get_engine()
         with engine.begin() as conn:
