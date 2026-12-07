@@ -65,6 +65,8 @@ PROTECTED: Tuple[Tuple[str, str], ...] = (
     ("POST", "/api/v1/recruiting/advance-week"),
     ("POST", "/api/v1/recruiting/rankings/regenerate"),
     ("POST", "/api/v1/recruiting/admin/"),
+    ("POST", "/api/v1/transfer-portal/advance-week"),
+    ("POST", "/api/v1/transfer-portal/admin/"),
     ("POST", "/api/v1/ifa/advance-week"),
     ("POST", "/api/v1/ifa/reset"),
     # /ifa/auction/start is a club action (any MLB club opens an auction by

@@ -90,6 +90,7 @@ JOB_CATEGORY: Dict[str, str] = {
     "fa_advance_phases": "free_agency",
     "recruiting_advance_week": "recruiting",
     "recruiting_rankings_regenerate": "recruiting",
+    "transfer_portal_advance_week": "recruiting",
     "ifa_advance_week": "ifa",
     "draft_auto_pick_expired": "admin",
     "draft_start": "draft",
@@ -394,6 +395,27 @@ def _st_recruiting(st, job, p):
     last = bool(total and rec["week"] >= total)
     return [{"title": f"Recruiting week {rec['week']}{tail} processes" + (" (final week)" if last else ""),
              "detail": {"week": rec["week"], "total": total}}]
+
+
+@stepper("transfer_portal_advance_week")
+def _st_transfer_portal(st, job, p):
+    portal = st.get("transfer_portal")
+    if not portal or portal.get("status") == "complete":
+        return []
+    total = int(portal.get("total") or 5)
+    times = max(1, int(p.get("times") or 1))
+    week = int(portal.get("week") or 0)
+    if portal.get("status") == "pending":
+        portal.update(status="active", week=1)
+        return [{"title": "Transfer portal opens", "detail": {"week": 1, "total": total}}]
+    # Processing week N moves the window to N + 1; the last one closes it.
+    done = min(total, week + times - 1)
+    portal["week"] = done + 1
+    last = done >= total
+    if last:
+        portal["status"] = "complete"
+    return [{"title": f"Transfer portal week {done} of {total} processes" + (" (final week)" if last else ""),
+             "detail": {"week": done, "total": total}}]
 
 
 @stepper("ifa_advance_week")
@@ -713,6 +735,14 @@ def load_state(conn) -> Dict[str, Any]:
                            {"i": lyid}).mappings().first()
         if drf:
             st["draft"] = dict(drf)
+        try:
+            from services import transfer_portal as _portal
+            if _portal.is_enabled(conn):
+                ps = _portal.get_state(conn, lyid)
+                st["transfer_portal"] = {"week": ps["current_week"], "total": ps["total_weeks"],
+                                         "status": ps["status"]}
+        except Exception:  # noqa: BLE001
+            pass
     return st
 
 

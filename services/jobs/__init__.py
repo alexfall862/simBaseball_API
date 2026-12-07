@@ -484,6 +484,42 @@ def recruiting_advance_week(ctx: JobContext) -> Dict[str, Any]:
     return {"advances": len(results), "last": results[-1] if results else None}
 
 
+@job("transfer_portal_advance_week", title="Transfer portal: advance week",
+     description="Advances the college transfer portal by N weeks (5 by default; week 0→1 opens it after "
+                 "the draft, the last week assigns everyone with interest and places the walk-ons).",
+     group="market",
+     params={"league_year_id": P_LYID, "times": {"type": "int", "default": 1, "label": "Weeks to advance"}})
+def transfer_portal_advance_week(ctx: JobContext) -> Dict[str, Any]:
+    from services import transfer_portal as portal
+    from sqlalchemy import text
+    lyid = ctx.league_year_id()
+    with ctx.engine.connect() as conn:
+        if not portal.is_enabled(conn):
+            ctx.skip("the transfer portal is not installed or is switched off")
+        state = portal.get_state(conn, lyid)
+        if state["status"] == "complete":
+            ctx.skip("the transfer portal has already closed")
+        if state["status"] == "pending":
+            draft = conn.execute(text("SELECT phase FROM draft_state WHERE league_year_id = :i"),
+                                 {"i": lyid}).first()
+            if draft is not None and draft[0] != "COMPLETE":
+                ctx.skip("the draft is not complete yet")
+    n = max(1, int(ctx.params.get("times") or 1))
+    results = []
+    for i in range(n):
+        ctx.check_cancel()
+        ctx.set_progress(i, n, f"transfer portal week advance {i + 1}/{n}")
+        with ctx.engine.begin() as conn:
+            r = portal.advance_portal_week(conn, lyid)
+        results.append(r)
+        ctx.log(f"transfer portal advanced: week {r.get('new_week')}, status {r.get('status')}, "
+                f"{len(r.get('commitments') or [])} commitments")
+        if r.get("status") == "complete":
+            break
+    ctx.set_progress(n, n, "done")
+    return {"advances": len(results), "last": results[-1] if results else None}
+
+
 @job("ifa_advance_week", title="IFA: advance week",
      description="Advances the international signing period by one week.",
      group="market", params={"league_year_id": P_LYID})

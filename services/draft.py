@@ -595,9 +595,17 @@ def complete_draft(conn, league_year_id: int) -> Dict[str, Any]:
         )
         from services.league_calendar import resolve_league_year
         ly_val = resolve_league_year(conn, league_year_id)
-        post.update(enroll_hs_walkons(conn, league_year_id, ly_val))
-        post.update(retire_undrafted_seniors(conn, league_year_id))
-        post.update(topup_college_rosters(conn, league_year_id, ly_val))
+        from services import transfer_portal as portal
+        if portal.is_enabled(conn):
+            # Unsigned high school graduates go to the transfer portal first;
+            # it places the walk-ons and tops rosters up when it closes
+            # (services/transfer_portal.close_window).
+            post["walkons_deferred_to_transfer_portal"] = True
+            post.update(retire_undrafted_seniors(conn, league_year_id))
+        else:
+            post.update(enroll_hs_walkons(conn, league_year_id, ly_val))
+            post.update(retire_undrafted_seniors(conn, league_year_id))
+            post.update(topup_college_rosters(conn, league_year_id, ly_val))
     except Exception as e:
         logger.exception("complete_draft: post-draft amateur resolution failed")
         post["error"] = str(e)

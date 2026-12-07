@@ -307,6 +307,12 @@ def create_app(config_object=Config):
         app.logger.exception("Failed to register practice blueprint: %s", e)
 
     try:
+        from transfer_portal import transfer_portal_bp
+        app.register_blueprint(transfer_portal_bp, url_prefix="/api/v1")
+    except Exception as e:
+        app.logger.exception("Failed to register transfer_portal blueprint: %s", e)
+
+    try:
         from recruiting import recruiting_bp
         app.register_blueprint(recruiting_bp, url_prefix="/api/v1")
     except Exception as e:
