@@ -244,3 +244,30 @@ def test_nothing_applies_before_the_tables_exist(monkeypatch):
     assert R.block_view(None, 1) == {"installed": False, "players": [], "needs": []}
     with pytest.raises(ValueError):
         R.block_add(None, 1, 100, None, None)
+
+
+def test_only_clubs_over_a_limit_are_looked_at():
+    engine = create_engine("sqlite://")
+    with engine.begin() as c:
+        c.execute(text("CREATE TABLE contracts (id INTEGER PRIMARY KEY, playerID INTEGER, current_level INTEGER, "
+                       "current_year INTEGER, isActive INTEGER, onIR INTEGER)"))
+        c.execute(text("CREATE TABLE contractDetails (id INTEGER PRIMARY KEY, contractID INTEGER, year INTEGER)"))
+        c.execute(text("CREATE TABLE contractTeamShare (contractDetailsID INTEGER, orgID INTEGER, isHolder INTEGER)"))
+        # org, level, on the injured list, active contract
+        players = [(1, 9, 0, 1), (1, 9, 0, 1), (1, 9, 0, 1),          # org 1: three at MLB
+                   (2, 9, 0, 1), (2, 9, 0, 1), (2, 9, 1, 1),          # org 2: two, and one on the list
+                   (3, 9, 0, 1), (3, 9, 0, 1), (3, 9, 0, 0),          # org 3: two, and a dead contract
+                   (4, 4, 0, 1), (4, 4, 0, 1), (4, 4, 0, 1),          # org 4: three unassigned
+                   (5, 8, 0, 1), (5, 8, 0, 1), (5, 8, 0, 1)]          # org 5: three at AAA
+        for i, (org, level, on_ir, active) in enumerate(players, start=1):
+            c.execute(text("INSERT INTO contracts VALUES (:i, :i, :l, 1, :a, :ir)"),
+                      {"i": i, "l": level, "a": active, "ir": on_ir})
+            # A second-year detail row must not count him twice.
+            c.execute(text("INSERT INTO contractDetails VALUES (:d, :i, 1), (:d2, :i, 2)"),
+                      {"d": i * 10, "d2": i * 10 + 1, "i": i})
+            c.execute(text("INSERT INTO contractTeamShare VALUES (:d, :o, 1), (:d2, :o, 1)"),
+                      {"d": i * 10, "d2": i * 10 + 1, "o": org})
+        limits = {9: {"max_roster": 2}, 8: {"max_roster": 2}, 4: {"max_roster": 2}}
+        assert R.clubs_over(c, limits) == [1, 5]
+        assert R.clubs_over(c, limits, org_id=5) == [5] and R.clubs_over(c, limits, org_id=2) == []
+        assert R.clubs_over(c, {9: {"max_roster": None}, 8: {"max_roster": 5}}) == []

@@ -404,6 +404,33 @@ def resolve_forced(conn, org_id: int, move_id: int, resolved_by: Optional[str]) 
     return bool(done)
 
 
+def clubs_over(conn, limits: Dict[int, Dict[str, Any]],
+               org_id: Optional[int] = None) -> List[int]:
+    """
+    The clubs with a level over its limit, from one count of active players.
+    Building a club's scouts' view costs a few tenths of a second, so the
+    sweep does it only for these: most weeks that is nobody.
+    """
+    rows = conn.execute(text("""
+        SELECT cts.orgID AS org_id, c.current_level AS level_id,
+               COUNT(DISTINCT c.playerID) AS active
+        FROM contracts c
+        JOIN contractDetails cd ON cd.contractID = c.id AND cd.year = c.current_year
+        JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id AND cts.isHolder = 1
+        WHERE c.isActive = 1 AND COALESCE(c.onIR, 0) = 0
+          AND c.current_level > :unassigned AND c.current_level <= :top
+        GROUP BY cts.orgID, c.current_level
+    """), {"unassigned": UNASSIGNED_LEVEL, "top": PRO_LEVELS[1]}).mappings().all()
+    over = set()
+    for row in rows:
+        high = (limits.get(int(row["level_id"])) or {}).get("max_roster")
+        if high is not None and int(row["active"]) > high:
+            over.add(int(row["org_id"]))
+    if org_id is not None:
+        over &= {int(org_id)}
+    return sorted(over)
+
+
 def enforce_limits(conn, league_year_id: int, *, dry_run: bool = False,
                    org_id: Optional[int] = None) -> Dict[str, Any]:
     """
@@ -423,13 +450,9 @@ def enforce_limits(conn, league_year_id: int, *, dry_run: bool = False,
     from services.transactions import demote_player
 
     limits = _limits(conn)
-    orgs = conn.execute(text(
-        "SELECT DISTINCT o.id, o.org_abbrev FROM organizations o "
-        "JOIN teams t ON t.orgID = o.id AND t.team_level = 9"
-        + (" WHERE o.id = :o" if org_id is not None else "")),
-        {"o": int(org_id)} if org_id is not None else {}).all()
     moves = []
-    for oid, abbrev in orgs:
+    for oid in clubs_over(conn, limits, org_id):
+        abbrev = _org_abbrev(conn, oid)
         players = _scouted(conn, int(oid), org_abbrev=abbrev)
         for level_id, limit in limits.items():
             if level_id == UNASSIGNED_LEVEL:
