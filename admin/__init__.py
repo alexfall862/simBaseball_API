@@ -4973,3 +4973,79 @@ def admin_roster_rules_save():
         return jsonify(ok=True, settings=settings), 200
     except ValueError as e:
         return jsonify(ok=False, error="validation", message=str(e)), 400
+
+
+# ---------------------------------------------------------------------------
+# Staff history: who ran each organization (services/staff_history.py)
+# ---------------------------------------------------------------------------
+
+def _staff_call(build, *, write=False):
+    guard = _require_admin()
+    if guard:
+        return guard
+    from db import get_engine
+    try:
+        engine = get_engine()
+        with (engine.begin() if write else engine.connect()) as conn:
+            return jsonify(ok=True, **build(conn)), 200
+    except ValueError as e:
+        return jsonify(ok=False, error="validation", message=str(e)), 400
+
+
+@admin_bp.get("/staff-history")
+def admin_staff_history():
+    """Every staff term. Query: league_year_id, org_id (both optional)."""
+    from services import staff_history
+    return _staff_call(lambda conn: {
+        "installed": staff_history.installed(conn),
+        "roles": staff_history.ROLE_LABELS,
+        **staff_history.choices(conn),
+        "terms": staff_history.list_terms(conn, request.args.get("league_year_id", type=int),
+                                          request.args.get("org_id", type=int)),
+    })
+
+
+@admin_bp.post("/staff-history")
+def admin_staff_history_add():
+    """Add a term. Body: org_id, league_year_id, role, username, first_week?,
+    last_week?, note?"""
+    from services import staff_history
+    body = request.get_json(silent=True) or {}
+    if not body.get("org_id") or not body.get("league_year_id"):
+        return jsonify(ok=False, error="validation", message="org_id and league_year_id are required"), 400
+    return _staff_call(lambda conn: {"term": staff_history.add_term(
+        conn, int(body["org_id"]), int(body["league_year_id"]), body, "admin")}, write=True)
+
+
+@admin_bp.put("/staff-history/<int:term_id>")
+def admin_staff_history_update(term_id: int):
+    """Change a term. Body: role, username, first_week?, last_week?, note?"""
+    from services import staff_history
+    body = request.get_json(silent=True) or {}
+    return _staff_call(lambda conn: {"term": staff_history.update_term(
+        conn, term_id, body, "admin")}, write=True)
+
+
+@admin_bp.delete("/staff-history/<int:term_id>")
+def admin_staff_history_delete(term_id: int):
+    from services import staff_history
+    return _staff_call(lambda conn: {"deleted": staff_history.delete_term(conn, term_id)}, write=True)
+
+
+@admin_bp.post("/staff-history/backfill")
+def admin_staff_history_backfill():
+    """Fill a past season from the seats as they stand now. Body:
+    league_year_id, dry_run (default true)."""
+    from services import staff_history
+    body = request.get_json(silent=True) or {}
+    if not body.get("league_year_id"):
+        return jsonify(ok=False, error="validation", message="league_year_id is required"), 400
+    return _staff_call(lambda conn: staff_history.backfill(
+        conn, int(body["league_year_id"]), dry_run=bool(body.get("dry_run", True))), write=True)
+
+
+@admin_bp.post("/staff-history/record")
+def admin_staff_history_record():
+    """Record the seats as they stand now against the current season."""
+    from services import staff_history
+    return _staff_call(lambda conn: staff_history.record_now(conn), write=True)

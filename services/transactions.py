@@ -1958,6 +1958,12 @@ def execute_trade(conn, trade_details: Dict[str, Any], league_year_id: int,
         **trade_details,
         "share_mutations": share_mutations,
         "ledger_entry_ids": trade_ledger_ids,
+        # Each player's level when he was traded, so a club's page can say
+        # which trades moved a player on or off an MLB roster.
+        "player_levels": {
+            str(pid): rows[0]["current_level"]
+            for pid, rows in contracts_by_player.items() if rows
+        },
     }
 
     tx_id = _log_transaction(

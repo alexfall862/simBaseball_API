@@ -115,6 +115,18 @@ def _write_seat(conn, org_id, league, role, username):
     col = _role_column(league, role)  # whitelisted column name
     conn.execute(text(f"UPDATE organizations SET {col} = :v WHERE id = :o"),
                  {"v": _stored_value(league, role, username), "o": int(org_id)})
+    _record_staff(conn, org_id)
+
+
+def _record_staff(conn, org_id):
+    """Note the new holder in the staff history (services/staff_history).
+    A failure there is logged; it never undoes the seat change."""
+    try:
+        from services.staff_history import record_now
+        with conn.begin_nested():
+            record_now(conn, int(org_id))
+    except Exception:  # noqa: BLE001
+        log.exception("staff history: recording org %s after a seat change failed", org_id)
 
 
 def _check_vacant(org, league, role, username, overwrite):

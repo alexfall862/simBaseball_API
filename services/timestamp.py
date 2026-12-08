@@ -1498,6 +1498,20 @@ def advance_week(broadcast: bool = True) -> bool:
             except Exception:
                 logger.exception("Listed position refresh failed, continuing")
 
+            # Who ran each organization this week (services/staff_history).
+            try:
+                from sqlalchemy import text as _text_sh
+                from services.staff_history import record_current
+                with engine.begin() as staff_conn:
+                    ly_sh = staff_conn.execute(_text_sh(
+                        "SELECT id FROM league_years WHERE league_year = :yr"),
+                        {"yr": league_year}).scalar()
+                    if ly_sh:
+                        recorded = record_current(staff_conn, int(ly_sh), int(current_week))
+                        logger.info(f"Staff history for week {current_week}: {recorded}")
+            except Exception:
+                logger.exception("Staff history recording failed, continuing")
+
             # Broadcast to WebSocket clients
             if broadcast:
                 from services.websocket_manager import ws_manager

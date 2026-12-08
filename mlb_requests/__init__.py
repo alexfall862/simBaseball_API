@@ -173,6 +173,14 @@ def approve_request():
 
             conn.commit()
 
+            # The new holder goes into the staff history (services/staff_history).
+            try:
+                from services.staff_history import record_now
+                record_now(conn, int(req_dict["org_id"]))
+                conn.commit()
+            except Exception:  # noqa: BLE001
+                log.exception("staff history: recording after an approval failed")
+
             # 4. Return updated request
             updated = conn.execute(
                 select(requests_tbl).where(requests_tbl.c.id == int(request_id))

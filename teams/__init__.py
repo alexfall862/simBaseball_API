@@ -1,5 +1,5 @@
 # teams/__init__.py
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
 from sqlalchemy import MetaData, Table, select, text, and_
 from sqlalchemy.exc import SQLAlchemyError
 from db import get_engine
@@ -226,3 +226,53 @@ def get_team_players(team_abbrev: str):
             ),
             503,
         )
+
+# ---------------------------------------------------------------------------
+# Organization pages (services/team_history.py)
+# ---------------------------------------------------------------------------
+
+def _team_page_call(build):
+    """Run a team page read: 400 for a bad request, 500 for a database error."""
+    from flask import current_app
+    from sqlalchemy.exc import SQLAlchemyError
+    try:
+        with get_engine().connect() as conn:
+            return jsonify(build(conn)), 200
+    except ValueError as e:
+        return jsonify(error="validation_error", message=str(e)), 400
+    except SQLAlchemyError:
+        current_app.logger.exception("team pages: database error")
+        return jsonify(error="database_error", message="Database error"), 500
+
+
+@teams_bp.get("/team-pages/<int:org_id>")
+def team_page(org_id: int):
+    """An organization's page: its clubs, staff and their history, payroll,
+    and its history (seasons, postseasons, titles, awards, franchise leaders,
+    draft classes)."""
+    from services import team_history
+    return _team_page_call(lambda conn: team_history.org_page(conn, org_id))
+
+
+@teams_bp.get("/team-pages/<int:org_id>/activity")
+def team_page_activity(org_id: int):
+    """Internal moves from the last week, and this season's trades that moved
+    a player on or off an MLB roster. Query: league_year_id (required)."""
+    league_year_id = request.args.get("league_year_id", type=int)
+    if not league_year_id:
+        return jsonify(error="missing_field", message="league_year_id is required"), 400
+    from services import team_history
+    return _team_page_call(lambda conn: team_history.org_activity(conn, org_id, league_year_id))
+
+
+@teams_bp.get("/team-pages/team/<int:team_id>/lineup")
+def team_page_lineup(team_id: int):
+    """The lineup the engine would field today from the club's gameplan.
+    Query: league_year_id (required), week (optional)."""
+    league_year_id = request.args.get("league_year_id", type=int)
+    if not league_year_id:
+        return jsonify(error="missing_field", message="league_year_id is required"), 400
+    week = request.args.get("week", 1, type=int)
+    from services import team_history
+    return _team_page_call(lambda conn: team_history.projected_lineup(
+        conn, team_id, league_year_id, week))
