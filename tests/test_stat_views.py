@@ -19,6 +19,14 @@ def test_months_are_four_four_five_then_the_postseason():
     assert V.month_label(13) == "Postseason" and V.month_label(2) == "Month 2"
 
 
+def test_weeks_add_up_into_months_in_order():
+    rows = [{"week": 5, "ab": 10, "h": 3}, {"week": 1, "ab": 4, "h": None},
+            {"week": 4, "ab": 6, "h": 2}, {"week": 54, "ab": 2, "h": 1}]
+    assert V.sum_weeks_into_months(rows) == [
+        (1, {"ab": 10, "h": 2}), (2, {"ab": 10, "h": 3}), (13, {"ab": 2, "h": 1})]
+    assert V.sum_weeks_into_months([]) == []
+
+
 def test_a_batting_line_works_out_its_rates():
     line = V.bat_line({"g": 3, "ab": 10, "h": 4, "d2": 1, "d3": 0, "hr": 1, "bb": 2,
                        "hbp": 0, "so": 3, "rbi": 5, "r": 2, "sb": 1})

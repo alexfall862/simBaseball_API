@@ -52,6 +52,20 @@ def month_label(month: int) -> str:
     return "Postseason" if month >= POSTSEASON_MONTH else "Month %d" % month
 
 
+def sum_weeks_into_months(rows) -> List[Tuple[int, Dict[str, int]]]:
+    """
+    Rows of sums by `week` added up into months, in order. Every other
+    column of a row is a number to add.
+    """
+    months: Dict[int, Dict[str, int]] = {}
+    for row in rows:
+        data = dict(row)
+        total = months.setdefault(month_of_week(int(data.pop("week"))), {})
+        for key, value in data.items():
+            total[key] = total.get(key, 0) + int(value or 0)
+    return sorted(months.items())
+
+
 # ---------------------------------------------------------------------------
 # Lines: sums in, the sums and their rates out
 # ---------------------------------------------------------------------------

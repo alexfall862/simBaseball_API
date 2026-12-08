@@ -2284,7 +2284,10 @@ def player_career(player_id: int):
 @stats_bp.get("/stats/player/<int:player_id>/splits")
 def player_game_splits(player_id: int):
     """
-    Batting and pitching splits: home/away and by opponent.
+    Batting and pitching splits: home/away, by opponent and by month.
+
+    A month is the interface's: twelve of 4, 4 and 5 weeks, with the
+    postseason as month 13 (services/stat_views.py).
 
     Query params: league_year_id (required)
     """
@@ -2349,6 +2352,51 @@ def player_game_splits(player_id: int):
                 GROUP BY split
             """), {"pid": player_id, "lyid": league_year_id}).mappings().all()
 
+            # By week, rolled up into months below.
+            bat_week = conn.execute(sa_text("""
+                SELECT gr.season_week AS week,
+                    SUM(gbl.at_bats) AS ab, SUM(gbl.hits) AS h,
+                    SUM(gbl.doubles_hit) AS d2, SUM(gbl.triples) AS d3,
+                    SUM(gbl.home_runs) AS hr, SUM(gbl.rbi) AS rbi,
+                    SUM(gbl.walks) AS bb, SUM(gbl.strikeouts) AS so,
+                    SUM(gbl.stolen_bases) AS sb, SUM(gbl.caught_stealing) AS cs,
+                    SUM(gbl.hbp) AS hbp, COUNT(*) AS g
+                FROM game_batting_lines gbl
+                JOIN game_results gr ON gr.game_id = gbl.game_id
+                WHERE gbl.player_id = :pid AND gbl.league_year_id = :lyid
+                GROUP BY gr.season_week
+            """), {"pid": player_id, "lyid": league_year_id}).mappings().all()
+
+            pit_week = conn.execute(sa_text("""
+                SELECT gr.season_week AS week,
+                    SUM(gpl.innings_pitched_outs) AS ipo,
+                    SUM(gpl.hits_allowed) AS ha, SUM(gpl.earned_runs) AS er,
+                    SUM(gpl.walks) AS bb, SUM(gpl.strikeouts) AS so,
+                    SUM(gpl.home_runs_allowed) AS hra,
+                    SUM(gpl.hbp) AS hbp, COUNT(*) AS g
+                FROM game_pitching_lines gpl
+                JOIN game_results gr ON gr.game_id = gpl.game_id
+                WHERE gpl.player_id = :pid AND gpl.league_year_id = :lyid
+                GROUP BY gr.season_week
+            """), {"pid": player_id, "lyid": league_year_id}).mappings().all()
+
+            pit_opp = conn.execute(sa_text("""
+                SELECT
+                    opp.team_abbrev AS opponent,
+                    SUM(gpl.innings_pitched_outs) AS ipo,
+                    SUM(gpl.hits_allowed) AS ha, SUM(gpl.earned_runs) AS er,
+                    SUM(gpl.walks) AS bb, SUM(gpl.strikeouts) AS so,
+                    SUM(gpl.home_runs_allowed) AS hra,
+                    SUM(gpl.hbp) AS hbp, COUNT(*) AS g
+                FROM game_pitching_lines gpl
+                JOIN game_results gr ON gr.game_id = gpl.game_id
+                JOIN teams opp ON opp.id = CASE WHEN gr.home_team_id = gpl.team_id
+                     THEN gr.away_team_id ELSE gr.home_team_id END
+                WHERE gpl.player_id = :pid AND gpl.league_year_id = :lyid
+                GROUP BY opp.team_abbrev
+                ORDER BY SUM(gpl.innings_pitched_outs) DESC
+            """), {"pid": player_id, "lyid": league_year_id}).mappings().all()
+
         def _bat_split(r):
             ab = int(r["ab"]); h = int(r["h"]); bb = int(r["bb"])
             hbp = int(r.get("hbp", 0) or 0)
@@ -2382,11 +2430,23 @@ def player_game_splits(player_id: int):
         batting_ha = {r["split"]: _bat_split(r) for r in bat_ha}
         batting_vs = [{**_bat_split(r), "opponent": r["opponent"]} for r in bat_opp]
         pitching_ha = {r["split"]: _pit_split(r) for r in pit_ha}
+        pitching_vs = [{**_pit_split(r), "opponent": r["opponent"]} for r in pit_opp]
+
+        from services.stat_views import month_label, sum_weeks_into_months
+        batting_month = [
+            {"month": month, "label": month_label(month), **_bat_split(total)}
+            for month, total in sum_weeks_into_months(bat_week)]
+        pitching_month = [
+            {"month": month, "label": month_label(month), **_pit_split(total)}
+            for month, total in sum_weeks_into_months(pit_week)]
 
         return jsonify(
             batting_home_away=batting_ha,
             batting_vs_opponent=batting_vs,
+            batting_by_month=batting_month,
             pitching_home_away=pitching_ha,
+            pitching_vs_opponent=pitching_vs,
+            pitching_by_month=pitching_month,
         ), 200
 
     except SQLAlchemyError as e:
