@@ -225,6 +225,19 @@ def _sim_one_subweek(ctx: JobContext, lyid: int, week: int, subweek: str,
     from services.game_payload import build_week_payloads
     from services.timestamp import update_timestamp, set_subweek_completed, set_run_games
 
+    # Clubs over a roster limit lose their surplus before the games are built
+    # (services/roster_rules.py). A failure here must not stop the games.
+    try:
+        from services import roster_rules
+        with ctx.engine.begin() as conn:
+            swept = roster_rules.enforce_limits(conn, lyid)
+        if swept.get("moves"):
+            ctx.log("roster limits: moved %d surplus player(s) to unassigned: %s" % (
+                len(swept["moves"]),
+                ", ".join("%s %s" % (m["org_abbrev"], m["name"]) for m in swept["moves"][:20])))
+    except Exception as e:  # noqa: BLE001
+        ctx.log(f"roster limits: not enforced this subweek ({e})")
+
     update_timestamp({"week": week, "run_games": True})
     games = 0
     empty = False
@@ -354,6 +367,21 @@ def sim_subweek(ctx: JobContext) -> Dict[str, Any]:
         raise ValueError("subweek must be a, b, c or d")
     week = int(ctx.params["week"])
     return _sim_one_subweek(ctx, ctx.league_year_id(), week, sw, ctx.params.get("league_level"), False)
+
+
+@job("roster_enforce_limits",
+     title="Roster limits: move surplus players to unassigned",
+     description="For every club over a level's roster limit, moves its lowest-rated surplus players (by the "
+                 "club's own scouts' overall) to the unassigned level and flags the move for the club. Runs by "
+                 "itself before each subweek's games; this is the same step by hand. Does nothing in the "
+                 "offseason. Dry run lists what would move.",
+     phases=["REGULAR_SEASON"],
+     params={"dry_run": {"type": "bool", "default": True, "label": "Only list what would move"}})
+def roster_enforce_limits_job(ctx: JobContext) -> Dict[str, Any]:
+    from services import roster_rules
+    with ctx.engine.begin() as conn:
+        return roster_rules.enforce_limits(conn, ctx.league_year_id(),
+                                           dry_run=bool(ctx.params.get("dry_run", True)))
 
 
 @job("advance_week",

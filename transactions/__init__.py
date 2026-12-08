@@ -7,7 +7,7 @@ All endpoints under /transactions/.
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
 
 from db import get_engine
@@ -986,3 +986,110 @@ def api_waiver_withdraw(waiver_id):
         return jsonify(error="validation", message=str(e)), 400
     except SQLAlchemyError:
         return jsonify(error="db_error", message="Database error"), 500
+
+
+# -----------------------------------------------------------------------
+# Organization movement and the trade block (services/roster_rules.py)
+# -----------------------------------------------------------------------
+
+def _rules_call(build, *, write=False):
+    """Run a roster-rules call: 400 for a refused request, 500 for a database error."""
+    try:
+        engine = get_engine()
+        with (engine.begin() if write else engine.connect()) as conn:
+            return jsonify(build(conn)), 200
+    except ValueError as e:
+        return jsonify(error="validation", message=str(e)), 400
+    except SQLAlchemyError:
+        current_app.logger.exception("roster rules: database error")
+        return jsonify(error="db_error", message="Database error"), 500
+
+
+@transactions_bp.get("/transactions/movement/<int:org_id>")
+def api_movement(org_id: int):
+    """
+    Every player a club holds from the unassigned level to MLB, as its own
+    scouts see him, with roster counts against the limits, injuries,
+    injured-list terms, the trade block and any forced moves to put right.
+
+    Query params: league_year_id (required)
+    """
+    lyid = request.args.get("league_year_id", type=int)
+    if not lyid:
+        return jsonify(error="missing_fields", fields=["league_year_id"]), 400
+    denied = _club_denied(org_id)
+    if denied:
+        return denied
+    from services import roster_rules
+    # Read-only, but it tidies forced moves that no longer apply.
+    return _rules_call(lambda conn: roster_rules.movement_view(conn, org_id, lyid), write=True)
+
+
+@transactions_bp.post("/transactions/movement/forced/<int:move_id>/resolve")
+def api_resolve_forced(move_id: int):
+    """A club acknowledges a move made to bring it inside its roster limits.
+    Body: org_id, resolved_by (optional)."""
+    body, err = _require_json("org_id")
+    if err:
+        return err
+    denied = _club_denied(body["org_id"])
+    if denied:
+        return denied
+    from services import roster_rules
+    return _rules_call(lambda conn: {"resolved": roster_rules.resolve_forced(
+        conn, int(body["org_id"]), move_id, body.get("resolved_by"))}, write=True)
+
+
+@transactions_bp.get("/trade-block")
+def api_trade_block():
+    """The league's trade block and what each club is looking for. Ratings
+    are the viewer's own scouts'. Query params: viewing_org_id (required)."""
+    viewing_org_id = request.args.get("viewing_org_id", type=int)
+    if not viewing_org_id:
+        return jsonify(error="missing_fields", fields=["viewing_org_id"]), 400
+    from services import roster_rules
+    # Read-only, but it drops listings of players a club no longer holds.
+    return _rules_call(lambda conn: roster_rules.block_view(conn, viewing_org_id), write=True)
+
+
+@transactions_bp.post("/trade-block")
+def api_trade_block_add():
+    """Put a player on the block, or change his note.
+    Body: org_id, player_id, note (optional), created_by (optional)."""
+    body, err = _require_json("org_id", "player_id")
+    if err:
+        return err
+    denied = _club_denied(body["org_id"])
+    if denied:
+        return denied
+    from services import roster_rules
+    return _rules_call(lambda conn: roster_rules.block_add(
+        conn, int(body["org_id"]), int(body["player_id"]), body.get("note"),
+        body.get("created_by")), write=True)
+
+
+@transactions_bp.delete("/trade-block/<int:org_id>/<int:player_id>")
+def api_trade_block_remove(org_id: int, player_id: int):
+    """Take a player off the block."""
+    denied = _club_denied(org_id)
+    if denied:
+        return denied
+    from services import roster_rules
+    return _rules_call(lambda conn: {"removed": roster_rules.block_remove(conn, org_id, player_id),
+                                     "org_id": org_id, "player_id": player_id}, write=True)
+
+
+@transactions_bp.put("/trade-block/needs")
+def api_trade_block_needs():
+    """Say what a club is looking for.
+    Body: org_id, positions (list), note (optional), updated_by (optional)."""
+    body, err = _require_json("org_id", "positions")
+    if err:
+        return err
+    denied = _club_denied(body["org_id"])
+    if denied:
+        return denied
+    from services import roster_rules
+    return _rules_call(lambda conn: roster_rules.set_needs(
+        conn, int(body["org_id"]), body["positions"], body.get("note"),
+        body.get("updated_by")), write=True)

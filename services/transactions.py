@@ -397,11 +397,18 @@ def place_on_ir(conn, contract_id: int, league_year_id: int,
     if org_id is None:
         raise ValueError("No holder org found for this contract")
 
+    # In season only a player who is hurt may be placed, and his term on the
+    # list starts now (services/roster_rules.py; nothing until it is installed).
+    from services import roster_rules
+    roster_rules.check_il_placement(conn, c["playerID"])
+
     conn.execute(
         update(t["contracts"])
         .where(t["contracts"].c.id == contract_id)
         .values(onIR=1)
     )
+    il_term = roster_rules.record_il_placement(
+        conn, contract_id, c["playerID"], org_id, league_year_id)
 
     tx_id = _log_transaction(
         conn,
@@ -418,6 +425,7 @@ def place_on_ir(conn, contract_id: int, league_year_id: int,
         "transaction_id": tx_id,
         "contract_id": contract_id,
         "player_id": c["playerID"],
+        "il_term": il_term,
         "player": {
             **_get_player_summary(conn, c["playerID"]),
             "current_level": c["current_level"],
@@ -438,6 +446,10 @@ def activate_from_ir(conn, contract_id: int, league_year_id: int,
     org_id = _get_holder_org(conn, contract_id)
     if org_id is None:
         raise ValueError("No holder org found for this contract")
+
+    # He stays on the list for its minimum term (services/roster_rules.py).
+    from services import roster_rules
+    roster_rules.check_il_activation(conn, contract_id, league_year_id)
 
     # Repair orphaned players: if the contract sits at an invalid level (e.g. it
     # was moved to "Unassigned" while on IR), restore the level recorded when it
@@ -487,6 +499,7 @@ def activate_from_ir(conn, contract_id: int, league_year_id: int,
         .values(**restore_values)
     )
 
+    roster_rules.clear_il_term(conn, contract_id)
     roster = _get_roster_count(conn, org_id, active_level)
 
     tx_id = _log_transaction(

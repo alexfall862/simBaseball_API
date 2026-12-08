@@ -4938,3 +4938,38 @@ from admin import routes_timeline  # noqa: E402,F401
 from admin import routes_assignments  # noqa: E402,F401
 from admin import routes_progression  # noqa: E402,F401
 from admin import routes_discord  # noqa: E402,F401
+
+
+# ---------------------------------------------------------------------------
+# Roster rules: limits and injured-list terms (services/roster_rules.py)
+# ---------------------------------------------------------------------------
+
+@admin_bp.get("/roster-rules")
+def admin_roster_rules():
+    """The roster rules as set, and whether they are turned on."""
+    guard = _require_admin()
+    if guard:
+        return guard
+    from db import get_engine
+    from services import roster_rules
+    with get_engine().connect() as conn:
+        return jsonify(installed=roster_rules.installed(conn),
+                       settings=roster_rules.get_settings(conn),
+                       clock=roster_rules.season_clock(conn)), 200
+
+
+@admin_bp.post("/roster-rules")
+def admin_roster_rules_save():
+    """Change the roster rules. Body: any of enforce_limits, il_min_weeks,
+    il_requires_injury."""
+    guard = _require_admin()
+    if guard:
+        return guard
+    from db import get_engine
+    from services import roster_rules
+    try:
+        with get_engine().begin() as conn:
+            settings = roster_rules.save_settings(conn, request.get_json(silent=True) or {})
+        return jsonify(ok=True, settings=settings), 200
+    except ValueError as e:
+        return jsonify(ok=False, error="validation", message=str(e)), 400
