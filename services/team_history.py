@@ -572,3 +572,162 @@ def projected_lineup(conn, team_id: int, league_year_id: int, week: int) -> Dict
                      for index, t in enumerate(turns)],
         "rotation_set": bool(turns),
     }
+
+
+# ---------------------------------------------------------------------------
+# The league's payrolls
+# ---------------------------------------------------------------------------
+
+def league_payrolls(conn) -> Dict[str, Any]:
+    """
+    Every MLB organization's salary this season, shares included (the same
+    sum an organization's page shows), most first, with its place. Clubs
+    that pay the same share a place. Public, as each page's payroll is.
+    """
+    from services.org_constants import MLB_ORG_MAX, MLB_ORG_MIN
+
+    rows = conn.execute(text("""
+        SELECT o.id AS org_id, o.org_abbrev, COALESCE(p.payroll, 0) AS payroll
+        FROM organizations o
+        LEFT JOIN (
+            SELECT cts.orgID AS org_id, SUM(cd.salary * cts.salary_share) AS payroll
+            FROM contracts c
+            JOIN contractDetails cd ON cd.contractID = c.id AND cd.year = c.current_year
+            JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id
+            WHERE c.isActive = 1
+            GROUP BY cts.orgID
+        ) p ON p.org_id = o.id
+        WHERE o.id BETWEEN :lo AND :hi
+    """), {"lo": MLB_ORG_MIN, "hi": MLB_ORG_MAX}).mappings().all()
+    clubs = sorted(({"org_id": int(r["org_id"]), "org_abbrev": r["org_abbrev"],
+                     "payroll": round(float(r["payroll"] or 0), 2)} for r in rows),
+                   key=lambda club: (-club["payroll"], club["org_abbrev"] or ""))
+    for index, club in enumerate(clubs):
+        same = index > 0 and club["payroll"] == clubs[index - 1]["payroll"]
+        club["rank"] = clubs[index - 1]["rank"] if same else index + 1
+    return {"clubs": clubs, "count": len(clubs)}
+
+
+# ---------------------------------------------------------------------------
+# A game not yet played
+# ---------------------------------------------------------------------------
+
+def games_before(conn, team_id: int, game: Dict[str, Any]) -> int:
+    """
+    The club's games still to play that come before ``game`` in its season:
+    earlier weeks, earlier days of the week, then earlier ids on the same day.
+    Each one is a rotation turn taken before it.
+    """
+    return int(conn.execute(text("""
+        SELECT COUNT(*) FROM gamelist g
+        LEFT JOIN game_results gr ON gr.game_id = g.id
+        WHERE g.season = :season AND gr.game_id IS NULL
+          AND (g.home_team = :t OR g.away_team = :t)
+          AND (g.season_week < :w
+               OR (g.season_week = :w AND (g.season_subweek < :d
+                   OR (g.season_subweek = :d AND g.id < :id))))
+    """), {"season": game["season"], "t": int(team_id), "w": int(game["season_week"]),
+           "d": game["season_subweek"], "id": int(game["id"])}).scalar() or 0)
+
+
+def probable_starter(rotation: Dict[str, Any], ahead: int) -> Tuple[int, str]:
+    """
+    (pitcher id, basis) for a game with ``ahead`` of the club's games before
+    it. The next game ("next"): whoever the engine would start today, rest
+    and spot starts included. A later one ("rotation"): the turn it falls on.
+    With no set rotation the engine chooses by rest on the day, so today's
+    choice stands in ("unset").
+    """
+    turns = rotation_turns(rotation.get("candidates") or [])
+    if ahead <= 0:
+        return int(rotation["starter_id"]), "next"
+    if not turns:
+        return int(rotation["starter_id"]), "unset"
+    return int(turns[ahead % len(turns)]["player_id"]), "rotation"
+
+
+def game_preview(conn, game_id: int) -> Dict[str, Any]:
+    """
+    Who should play in a game not yet played, from each club's gameplan as it
+    stands: each side's probable starter by its rotation's turns, and the
+    lineup the engine's own builder fields against the other side's starter
+    (so a platoon plan shows the side it would use). Probable, not certain:
+    rest, injuries and gameplan changes before the day can change it. Only
+    names, positions and order go out, as with ``projected_lineup``. A played
+    game says so; its box score has the real lineups.
+    """
+    from services.game_payload import (
+        _get_level_rules_for_league, _get_pitch_hands_bulk,
+        _resolve_league_year_id_for_game, build_team_game_side,
+    )
+    from services.rotation import get_rotation_pitcher_ids, pick_starting_pitcher
+
+    game = conn.execute(text(
+        "SELECT id, season, season_week, season_subweek, league_level, home_team, away_team "
+        "FROM gamelist WHERE id = :g"), {"g": int(game_id)}).mappings().first()
+    if not game:
+        raise ValueError("No game %s" % game_id)
+    base = {"game_id": int(game_id), "season_week": int(game["season_week"]),
+            "season_subweek": game["season_subweek"]}
+    if conn.execute(text("SELECT 1 FROM game_results WHERE game_id = :g"),
+                    {"g": int(game_id)}).first():
+        return {**base, "played": True, "home": None, "away": None}
+
+    league_year_id = int(_resolve_league_year_id_for_game(conn, game))
+    level = int(game["league_level"])
+    use_dh = bool(_get_level_rules_for_league(conn, level).get("dh"))
+    teams = {"home": int(game["home_team"]), "away": int(game["away_team"])}
+
+    picks: Dict[str, Optional[Dict[str, Any]]] = {}
+    for side, team_id in teams.items():
+        try:
+            rotation = pick_starting_pitcher(conn, team_id, league_year_id)
+        except ValueError:
+            picks[side] = None           # no pitcher on the roster
+            continue
+        ahead = games_before(conn, team_id, game)
+        starter_id, basis = probable_starter(rotation, ahead)
+        picks[side] = {"starter_id": starter_id, "basis": basis, "games_before": ahead}
+    hands = _get_pitch_hands_bulk(conn, [p["starter_id"] for p in picks.values() if p])
+
+    out: Dict[str, Any] = {**base, "played": False, "league_year_id": league_year_id}
+    for side, team_id in teams.items():
+        pick = picks[side]
+        other = picks["away" if side == "home" else "home"]
+        empty = {"team_id": team_id, "starting_pitcher": None, "lineup": [],
+                 "basis": None, "games_before": None}
+        if pick is None:
+            out[side] = {**empty, "reason": "The club has no pitchers on its roster."}
+            continue
+        built = build_team_game_side(
+            conn=conn, team_id=team_id, league_level_id=level,
+            league_year_id=league_year_id, season_week=max(1, int(game["season_week"])),
+            starter_id=int(pick["starter_id"]),
+            vs_hand=hands.get(int(other["starter_id"])) if other else None,
+            random_seed=None, use_dh=use_dh,
+            rotation_pitcher_ids=get_rotation_pitcher_ids(conn, team_id),
+        )
+        if built.get("starting_pitcher_id") is None:
+            out[side] = {**empty, "reason": "The club has nobody on its roster."}
+            continue
+        fielded = {int(pid): code for code, pid in (built.get("defense") or {}).items()
+                   if pid is not None and code in POSITION_LABELS}
+        lineup_ids = [int(pid) for pid in built.get("lineup") or []]
+        sp_id = int(built["starting_pitcher_id"])
+        names = _names(conn, lineup_ids + [sp_id])
+
+        def who(pid: int) -> Dict[str, Any]:
+            return {"player_id": pid, **names.get(pid, {"name": "Player %d" % pid})}
+
+        out[side] = {
+            "team_id": team_id,
+            "starting_pitcher": {**who(sp_id), "throws": hands.get(sp_id)},
+            "lineup": [{**who(pid), "order": index + 1,
+                        "position": POSITION_LABELS.get(fielded.get(pid, ""), None)}
+                       for index, pid in enumerate(lineup_ids)],
+            "basis": pick["basis"],
+            "games_before": pick["games_before"],
+            # Against which hand the lineup was set, as the engine saw it.
+            "vs_hand": hands.get(int(other["starter_id"])) if other else None,
+        }
+    return out

@@ -5049,3 +5049,28 @@ def admin_staff_history_record():
     """Record the seats as they stand now against the current season."""
     from services import staff_history
     return _staff_call(lambda conn: staff_history.record_now(conn), write=True)
+
+
+# ---------------------------------------------------------------------------
+# College five-for-five: the one-time move to five seasons of eligibility
+# (services/college_classes.py, docs/college_five_for_five.md)
+# ---------------------------------------------------------------------------
+
+@admin_bp.post("/college-five-for-five")
+def admin_college_five_for_five():
+    """Move every college contract to five seasons and relabel this year's
+    draft pool. Body: dry_run (default true). Safe to run again: a contract
+    is only ever converted once."""
+    guard = _require_admin()
+    if guard:
+        return guard
+    from db import get_engine
+    from services import college_classes
+    body = request.get_json(silent=True) or {}
+    dry_run = bool(body.get("dry_run", True))
+    try:
+        with get_engine().begin() as conn:
+            return jsonify(ok=True, **college_classes.convert_to_five(
+                conn, dry_run=dry_run, executed_by="admin")), 200
+    except ValueError as e:
+        return jsonify(ok=False, error="validation", message=str(e)), 400

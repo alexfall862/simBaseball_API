@@ -279,3 +279,106 @@ def test_recent_activity_keeps_the_last_week_and_mlb_trades(conn):
 def test_an_unknown_organization_is_refused(conn):
     with pytest.raises(ValueError):
         T.org_page(conn, 99)
+
+
+# --------------------------------------------------------------------------- #
+# The league's payrolls, and a game not yet played
+# --------------------------------------------------------------------------- #
+
+def test_the_league_payrolls_rank_every_mlb_club_by_this_season_salary(conn):
+    answer = T.league_payrolls(conn)
+    # NYM: 1,000,000 + half of 500,000 + the past year's 400,000 is not this season's.
+    # PHI: the other half of 500,000. ATL pays nobody and is still ranked.
+    assert answer["count"] == 3
+    assert [(c["org_abbrev"], c["payroll"], c["rank"]) for c in answer["clubs"]] ==         [("NYM", 1250000.0, 1), ("PHI", 250000.0, 2), ("ATL", 0.0, 3)]
+    nym = answer["clubs"][0]["payroll"]
+    assert nym == T.org_page(conn, 1)["payroll"]          # the same sum the page shows
+
+
+def test_clubs_that_pay_the_same_share_a_place(conn):
+    conn.execute(text("INSERT INTO contracts VALUES (7, 102, 9, 1, 1, 0)"))
+    conn.execute(text("INSERT INTO contractDetails VALUES (70, 7, 1, 250000)"))
+    conn.execute(text("INSERT INTO contractTeamShare VALUES (70, 3, 1, 1.0)"))
+    ranks = {c["org_abbrev"]: c["rank"] for c in T.league_payrolls(conn)["clubs"]}
+    assert ranks == {"NYM": 1, "ATL": 2, "PHI": 2}
+
+
+def _gamelist(conn):
+    conn.execute(text("CREATE TABLE gamelist (id INTEGER PRIMARY KEY, season INTEGER, season_week INTEGER, "
+                      "season_subweek TEXT, league_level INTEGER, home_team INTEGER, away_team INTEGER)"))
+    # NYM's week 7: a and b against PHI (a played), c at ATL; week 8 day a against PHI.
+    conn.execute(text("INSERT INTO gamelist VALUES (201, 1, 7, 'a', 9, 1, 2), (202, 1, 7, 'b', 9, 1, 2), "
+                      "(203, 1, 7, 'c', 9, 3, 1), (204, 1, 8, 'a', 9, 2, 1), (205, 1, 7, 'd', 9, 2, 3)"))
+    conn.execute(text("INSERT INTO game_results (game_id, season, league_level, game_type, home_team_id, "
+                      "away_team_id, home_score, away_score, game_outcome) "
+                      "VALUES (201, 1, 9, 'regular', 1, 2, 3, 2, 'HOME_WIN')"))
+    return {r["id"]: dict(r) for r in conn.execute(text("SELECT * FROM gamelist")).mappings()}
+
+
+def test_a_game_counts_the_club_games_still_to_play_before_it(conn):
+    games = _gamelist(conn)
+    # Game 201 is played, so it is no turn: 202 is NYM's next game.
+    assert T.games_before(conn, 1, games[202]) == 0
+    assert T.games_before(conn, 1, games[203]) == 1
+    assert T.games_before(conn, 1, games[204]) == 2
+    # Each club counts its own games: PHI has 202 and its week 7 day d home game
+    # against ATL (205) before 204; ATL has none before 203.
+    assert T.games_before(conn, 2, games[204]) == 2
+    assert T.games_before(conn, 3, games[203]) == 0
+
+
+def test_the_probable_starter_is_the_turn_a_game_falls_on():
+    rotation = {"starter_id": 50,
+                "candidates": [{"player_id": 50, "slot": 3}, {"player_id": 51, "slot": 4},
+                               {"player_id": 52, "slot": 1}, {"player_id": 60, "slot": None}]}
+    assert T.probable_starter(rotation, 0) == (50, "next")
+    assert T.probable_starter(rotation, 1) == (51, "rotation")
+    assert T.probable_starter(rotation, 3) == (50, "rotation")          # wraps round
+    # A tired starter today: the engine's own choice for the next game only.
+    tired = {**rotation, "starter_id": 60}
+    assert T.probable_starter(tired, 0) == (60, "next")
+    assert T.probable_starter(tired, 1) == (51, "rotation")
+    # No set rotation: the engine chooses on the day, so today's choice stands in.
+    assert T.probable_starter({"starter_id": 70, "candidates": [{"player_id": 70}]}, 2) == (70, "unset")
+
+
+def test_a_preview_sets_each_lineup_against_the_other_side_starter(conn, monkeypatch):
+    from services import game_payload, rotation
+    games = _gamelist(conn)
+    conn.execute(text("INSERT INTO simbbPlayers VALUES (110, 'Lefty', 'Lou', 'Pitcher'), "
+                      "(111, 'Righty', 'Ray', 'Pitcher'), (112, 'Rex', 'Roe', 'Pitcher')"))
+    turns = {1: [{"player_id": 110, "slot": 1}], 2: [{"player_id": 111, "slot": 2},
+                                                      {"player_id": 112, "slot": 3}]}
+    monkeypatch.setattr(rotation, "pick_starting_pitcher", lambda _c, team, _ly: {
+        "starter_id": turns[team][0]["player_id"], "candidates": turns[team]})
+    monkeypatch.setattr(rotation, "get_rotation_pitcher_ids", lambda _c, team: set())
+    monkeypatch.setattr(game_payload, "_resolve_league_year_id_for_game", lambda _c, _g: 1)
+    monkeypatch.setattr(game_payload, "_get_level_rules_for_league", lambda _c, _l: {"dh": True})
+    monkeypatch.setattr(game_payload, "_get_pitch_hands_bulk",
+                        lambda _c, ids: {110: "L", 111: "R", 112: "R"})
+    seen = {}
+
+    def build(**kw):
+        seen[kw["team_id"]] = (kw["starter_id"], kw["vs_hand"])
+        hitters = [100, 102] if kw["team_id"] == 1 else [101]
+        return {"starting_pitcher_id": kw["starter_id"], "lineup": hitters,
+                "defense": {"c": hitters[0], "rf": None}}
+    monkeypatch.setattr(game_payload, "build_team_game_side", build)
+
+    preview = T.game_preview(conn, 204)        # PHI home to NYM, week 8
+    assert preview["played"] is False
+    # NYM has 202 and 203 to play first: one-man rotation, so 110 again.
+    # PHI has 202 and 205 first, so its two-man rotation comes back round to 111.
+    assert seen == {1: (110, "R"), 2: (111, "L")}
+    away, home = preview["away"], preview["home"]
+    assert away["starting_pitcher"] == {"player_id": 110, "name": "Lefty Lou", "ptype": "Pitcher", "throws": "L"}
+    assert (away["basis"], away["games_before"], away["vs_hand"]) == ("rotation", 2, "R")
+    assert [(p["name"], p["order"], p["position"]) for p in away["lineup"]] ==         [("Al Able", 1, "C"), ("Cy Cole", 2, None)]
+    assert home["starting_pitcher"]["name"] == "Righty Ray" and home["games_before"] == 2
+    # Game 202, PHI's next: whoever the engine would start today.
+    assert T.game_preview(conn, 202)["away"]["basis"] == "next"
+    # A played game has its box score instead.
+    assert T.game_preview(conn, 201) == {"game_id": 201, "season_week": 7, "season_subweek": "a",
+                                         "played": True, "home": None, "away": None}
+    with pytest.raises(ValueError):
+        T.game_preview(conn, 999)

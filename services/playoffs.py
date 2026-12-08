@@ -2531,6 +2531,8 @@ def get_bracket(conn, league_year_id: int, league_level: int) -> Dict[str, Any]:
     """), {"lyid": league_year_id, "level": league_level}).mappings().all()
 
     result = {"league_year_id": league_year_id, "league_level": league_level, "rounds": {}}
+    # Each series' games, so the page can open any of them.
+    games_by_series = _series_game_list(conn, league_year_id, league_level, series)
 
     for s in series:
         rnd = s["round"]
@@ -2544,6 +2546,7 @@ def get_bracket(conn, league_year_id: int, league_level: int) -> Dict[str, Any]:
             "series_length": int(s["series_length"]),
             "status": s["status"],
             "winner": {"id": int(s["winner_team_id"]), "abbrev": s["winner_abbrev"]} if s["winner_team_id"] else None,
+            "games": games_by_series.get(int(s["id"]), []),
         })
 
     # Add CWS bracket state and conference tournament grouping if level 3
@@ -3001,15 +3004,43 @@ def _sk_build_cws(conn, league_year_id, existing, games_by_series):
     return brackets
 
 
-def _load_series_games(conn, league_year_id, league_level, series_rows):
+def _assign_series_games(series_rows, games):
     """
-    Map each playoff series id → its ordered per-game line scores.
+    Pair each playoff game with the series it belongs to, as (series, game).
 
     There is no FK from games to playoff_series, so games are matched by the
     unordered team pair and sequenced by week/subweek.  When the same pair meets
     twice (CWS double-elim), each game is assigned to the most recent series of
-    that pair whose start_week is at or before the game's week.  Scores are
-    normalized to team_a's perspective: {a, b, win_a, win_b}.
+    that pair whose start_week is at or before the game's week.  ``games`` must
+    come in week/subweek order; a game no series claims is left out.
+    """
+    # Index series by unordered team pair, sorted by start_week.
+    pair_series: Dict[frozenset, List] = {}
+    for s in series_rows:
+        key = frozenset((int(s["team_a_id"]), int(s["team_b_id"])))
+        pair_series.setdefault(key, []).append(s)
+    for lst in pair_series.values():
+        lst.sort(key=lambda r: int(r["start_week"]))
+
+    for g in games:
+        key = frozenset((int(g["home_id"]), int(g["away_id"])))
+        cands = pair_series.get(key)
+        if not cands:
+            continue
+        chosen = cands[0]
+        for s in cands:
+            if int(s["start_week"]) <= int(g["season_week"]):
+                chosen = s
+            else:
+                break
+        yield chosen, g
+
+
+def _load_series_games(conn, league_year_id, league_level, series_rows):
+    """
+    Map each playoff series id → its ordered per-game line scores, played
+    games only.  Scores are normalized to team_a's perspective:
+    {a, b, win_a, win_b}.  See ``_assign_series_games`` for the matching.
     """
     games = conn.execute(sa_text("""
         SELECT gl.home_team AS home_id, gl.away_team AS away_id,
@@ -3026,26 +3057,8 @@ def _load_series_games(conn, league_year_id, league_level, series_rows):
         ORDER BY gl.season_week, gl.season_subweek
     """), {"level": league_level, "lyid": league_year_id}).mappings().all()
 
-    # Index series by unordered team pair, sorted by start_week.
-    pair_series: Dict[frozenset, List] = {}
-    for s in series_rows:
-        key = frozenset((int(s["team_a_id"]), int(s["team_b_id"])))
-        pair_series.setdefault(key, []).append(s)
-    for lst in pair_series.values():
-        lst.sort(key=lambda r: int(r["start_week"]))
-
     out: Dict[int, List] = {}
-    for g in games:
-        key = frozenset((int(g["home_id"]), int(g["away_id"])))
-        cands = pair_series.get(key)
-        if not cands:
-            continue
-        chosen = cands[0]
-        for s in cands:
-            if int(s["start_week"]) <= int(g["season_week"]):
-                chosen = s
-            else:
-                break
+    for chosen, g in _assign_series_games(series_rows, games):
         if int(g["home_id"]) == int(chosen["team_a_id"]):
             a, b = int(g["home_score"]), int(g["away_score"])
         else:
@@ -3055,6 +3068,48 @@ def _load_series_games(conn, league_year_id, league_level, series_rows):
             "a": a, "b": b,
             "win_a": win is not None and int(win) == int(chosen["team_a_id"]),
             "win_b": win is not None and int(win) == int(chosen["team_b_id"]),
+        })
+    return out
+
+
+def _series_game_list(conn, league_year_id, league_level, series_rows):
+    """
+    Map each playoff series id → its games in order, played or still to
+    play, with what a game page needs: the game id, when it is, both teams
+    and, once played, the score.  Matching as ``_assign_series_games``.
+    """
+    games = conn.execute(sa_text("""
+        SELECT gl.id AS game_id, gl.home_team AS home_id, gl.away_team AS away_id,
+               gl.season_week, gl.season_subweek,
+               gr.game_id AS result_id, gr.home_score, gr.away_score,
+               gr.winning_team_id, gr.game_outcome
+        FROM gamelist gl
+        LEFT JOIN game_results gr ON gr.game_id = gl.id
+        WHERE gl.game_type = 'playoff' AND gl.league_level = :level
+          AND gl.season = (
+              SELECT s.id FROM seasons s
+              JOIN league_years ly ON ly.league_year = s.year
+              WHERE ly.id = :lyid LIMIT 1
+          )
+        ORDER BY gl.season_week, gl.season_subweek, gl.id
+    """), {"level": league_level, "lyid": league_year_id}).mappings().all()
+
+    out: Dict[int, List] = {}
+    for chosen, g in _assign_series_games(series_rows, games):
+        listed = out.setdefault(int(chosen["id"]), [])
+        played = g["result_id"] is not None
+        listed.append({
+            "game_id": int(g["game_id"]),
+            "game_number": len(listed) + 1,
+            "season_week": int(g["season_week"]),
+            "season_subweek": g["season_subweek"],
+            "home_team_id": int(g["home_id"]),
+            "away_team_id": int(g["away_id"]),
+            "played": played,
+            "home_score": int(g["home_score"]) if played and g["home_score"] is not None else None,
+            "away_score": int(g["away_score"]) if played and g["away_score"] is not None else None,
+            "winning_team_id": int(g["winning_team_id"]) if g["winning_team_id"] is not None else None,
+            "game_outcome": g["game_outcome"],
         })
     return out
 

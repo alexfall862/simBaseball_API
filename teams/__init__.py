@@ -245,6 +245,21 @@ def _team_page_call(build):
         return jsonify(error="database_error", message="Database error"), 500
 
 
+@teams_bp.get("/team-pages/payrolls")
+def team_page_payrolls():
+    """Every MLB organization's payroll this season, most first, with its place."""
+    from services import team_history
+    return _team_page_call(team_history.league_payrolls)
+
+
+@teams_bp.get("/team-pages/game/<int:game_id>/preview")
+def team_page_game_preview(game_id: int):
+    """A game not yet played: each side's probable starter and the lineup its
+    gameplan would field against the other's. A played game says so."""
+    from services import team_history
+    return _team_page_call(lambda conn: team_history.game_preview(conn, game_id))
+
+
 @teams_bp.get("/team-pages/<int:org_id>")
 def team_page(org_id: int):
     """An organization's page: its clubs, staff and their history, payroll,

@@ -32,7 +32,7 @@ PICKS_PER_RUN = 10        # single-pick cards posted in one pass
 CLASSES_PER_RUN = 6       # club classes posted in one pass
 
 CLASS_LABELS = {"hs_senior": "High school", "freshman": "College FR", "sophomore": "College SO",
-                "junior": "College JR", "senior": "College SR"}
+                "junior": "College JR", "senior": "College SR", "graduate": "College GR"}
 
 
 # --------------------------------------------------------------------------- #

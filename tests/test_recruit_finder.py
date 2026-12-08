@@ -127,11 +127,13 @@ def test_only_what_the_program_has_scouted_counts_as_scouted():
 
 
 def test_a_roster_is_counted_by_position_and_class():
-    assert [F.class_of(1, False), F.class_of(4, False), F.class_of(4, True), F.class_of(9, False)] == \
-        ["FR", "SR", "JR", "SR"]
+    # Five seasons: year 1 of 5 is a freshman, the last year a graduate; a
+    # transfer on a two-year contract is a senior in its first year.
+    assert [F.class_of(5, 1), F.class_of(5, 4), F.class_of(5, 5), F.class_of(2, 1)] == [
+        "FR", "SR", "GR", "SR"]
     table = F.needs_table([
         {"position": "SS", "class": "SR", "leaving": True}, {"position": "SS", "class": "FR", "leaving": False},
-        {"position": "SP", "class": "JR", "leaving": False}, {"position": "RP", "class": "SR", "leaving": True},
+        {"position": "SP", "class": "JR", "leaving": False}, {"position": "RP", "class": "GR", "leaving": True},
         {"position": "DH", "class": "SO", "leaving": False}])
     by = {row["position"]: row for row in table}
     assert (by["SS"]["total"], by["SS"]["leaving"], by["SS"]["returning"]) == (2, 1, 1)

@@ -38,7 +38,8 @@ from services.org_constants import is_college_org
 log = logging.getLogger(__name__)
 
 COLLEGE_LEVEL = 3
-COLLEGE_YEARS = 4
+# Five seasons of college eligibility, no redshirt (services/college_classes.py).
+from services.college_classes import COLLEGE_YEARS, class_name_for_left  # noqa: E402
 
 _INSTALLED = False
 
@@ -197,10 +198,10 @@ def interest_stage(total_interest: float, threshold: float) -> str:
 
 
 def class_label(eligibility_years: int, redshirted: bool = False) -> str:
-    """A player's class for the coming season from the seasons he has left."""
-    name = {4: "Freshman", 3: "Sophomore", 2: "Junior", 1: "Senior"}.get(
-        max(1, min(COLLEGE_YEARS, int(eligibility_years))), "Senior")
-    return f"Redshirt {name.lower()}" if redshirted else name
+    """A player's class for the coming season from the seasons he has left:
+    "Freshman" with five, "Graduate" with one. ``redshirted`` is from before
+    college moved to five seasons for everyone and no longer changes the name."""
+    return class_name_for_left(eligibility_years)
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +294,7 @@ def cut_player(conn, org_id: int, player_id: int, league_year_id: int,
              redshirted, entered_week, status)
         VALUES (:ly, :pid, 'cut', :org, :years, :rs, :week, 'available')
     """), {"ly": int(league_year_id), "pid": int(player_id), "org": int(org_id),
-           "years": min(remaining, COLLEGE_YEARS), "rs": 1 if contract["isExtension"] else 0,
+           "years": min(remaining, COLLEGE_YEARS), "rs": 0,   # no redshirts any more
            "week": int(state["current_week"])})
     # A player who enters once the window is open needs his stars now.
     if state["status"] == "active":
@@ -450,10 +451,6 @@ def _sign(conn, league_year_id: int, league_year_val: int, entry: Dict[str, Any]
     years = max(1, min(COLLEGE_YEARS, int(entry["eligibility_years"])))
     contract_id = create_amateur_contract(conn, pid, int(org_id), COLLEGE_LEVEL, years,
                                           int(league_year_val))
-    if entry.get("redshirted"):
-        # He has used his redshirt; the flag travels with him.
-        conn.execute(text("UPDATE contracts SET isExtension = 1 WHERE id = :cid"),
-                     {"cid": contract_id})
     conn.execute(text("""
         INSERT INTO transfer_portal_commitments
             (player_id, org_id, league_year_id, week_committed, points_total,
@@ -570,9 +567,6 @@ def _place_leftover_cuts(conn, league_year_id: int, league_year_val: int) -> Dic
         years = max(1, min(COLLEGE_YEARS, int(row["eligibility_years"])))
         contract_id = create_amateur_contract(conn, pid, org, COLLEGE_LEVEL, years,
                                               int(league_year_val))
-        if row["redshirted"]:
-            conn.execute(text("UPDATE contracts SET isExtension = 1 WHERE id = :cid"),
-                         {"cid": contract_id})
         conn.execute(text("""
             UPDATE transfer_portal_entries SET status = 'walkon'
             WHERE league_year_id = :ly AND player_id = :pid

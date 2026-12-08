@@ -67,8 +67,9 @@ def test_interest_stage_and_class_labels():
     assert portal.interest_stage(30, 40) == "Narrowing"
     assert portal.interest_stage(40, 40) == "Ready to commit"
     assert portal.interest_stage(0, 0) == "Open"
-    assert [portal.class_label(n) for n in (4, 3, 2, 1)] == ["Freshman", "Sophomore", "Junior", "Senior"]
-    assert portal.class_label(2, True) == "Redshirt junior"
+    assert [portal.class_label(n) for n in (5, 4, 3, 2, 1)] == [
+        "Freshman", "Sophomore", "Junior", "Senior", "Graduate"]
+    assert portal.class_label(2, True) == "Senior"          # no redshirt names any more
 
 
 # ── database scenarios ────────────────────────────────────────────────

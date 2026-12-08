@@ -23,7 +23,9 @@ log = logging.getLogger("app")
 
 MINOR_SALARY = Decimal("40000.00")
 LEAGUE_YEAR = 2026
-REDSHIRT_RATE = 0.20
+# College is five seasons of eligibility for everyone, with no redshirt
+# (services/college_classes.py).
+COLLEGE_SEASONS = 5
 
 HS_ORG_ID = 340
 HS_LEVEL = 1
@@ -250,18 +252,14 @@ def seed_amateur_contracts(engine=None) -> Dict[str, Any]:
                     continue
                 assignments.append((p, INTAM_ORG_ID, INTAM_LEVEL, years, 1, False))
 
-            # College — round-robin, 4-year (or 5 redshirt), current_year = age - 18
+            # College — round-robin, five seasons for everyone (no redshirt),
+            # current_year = age - 18
             college_assignments = _distribute_college_players(college)
-            redshirt_count = 0
+            redshirt_count = 0     # always 0 now; still reported for the admin panel
             for p, org_id in college_assignments:
-                is_redshirt = random.random() < REDSHIRT_RATE
-                years = 5 if is_redshirt else 4
+                is_redshirt = False
+                years = COLLEGE_SEASONS
                 current_year = p["age"] - 18
-
-                # Force redshirt if over-age for non-redshirt contract
-                if current_year > years:
-                    is_redshirt = True
-                    years = 5
 
                 if current_year <= 0 or current_year > years:
                     skipped_zero += 1
@@ -520,12 +518,9 @@ def populate_college_orgs(
             # Create contracts for all players in this org
             contract_rows = []
             for p in org_players:
-                is_redshirt = random.random() < REDSHIRT_RATE
-                years = 5 if is_redshirt else 4
+                is_redshirt = False          # five seasons for everyone
+                years = COLLEGE_SEASONS
                 current_year = p["age"] - 18
-                if current_year > years:
-                    is_redshirt = True
-                    years = 5
                 if current_year <= 0 or current_year > years:
                     continue
                 contract_rows.append({

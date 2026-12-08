@@ -67,14 +67,18 @@ MAX_SIGNING_OFFERS = 3
 
 # Bonus ask = slot_value * class_mult * talent_mult. Underclassmen ask for
 # more (they can go back to school) and are less willing to take a discount.
+# College classes are by seasons left after this one (five seasons of
+# eligibility, services/college_classes.py): a graduate has none, a senior one.
+NO_LEVERAGE_CLASS = "graduate"
 CLASS_MULT = {
-    "senior": Decimal("1.00"), "junior": Decimal("1.15"),
-    "sophomore": Decimal("1.35"), "freshman": Decimal("1.60"),
+    "graduate": Decimal("1.00"), "senior": Decimal("1.15"),
+    "junior": Decimal("1.35"), "sophomore": Decimal("1.60"),
+    "freshman": Decimal("1.60"),
     "hs_senior": Decimal("1.10"),
 }
 WILLINGNESS = {
-    "senior": 1.0, "hs_senior": 1.0, "junior": 0.6,
-    "sophomore": 0.35, "freshman": 0.2,
+    "graduate": 1.0, "hs_senior": 1.0, "senior": 0.6,
+    "junior": 0.35, "sophomore": 0.2, "freshman": 0.2,
 }
 TALENT_MULT_TOP = Decimal("1.30")
 TALENT_MULT_BOTTOM = Decimal("0.90")
@@ -91,7 +95,7 @@ def talent_multiplier(draft_rank: Optional[int], pool_size: int) -> Decimal:
 
 def compute_bonus_ask(slot_value, class_year: Optional[str],
                       draft_rank: Optional[int], pool_size: int) -> Decimal:
-    cls = CLASS_MULT.get((class_year or "senior").lower(), Decimal("1.00"))
+    cls = CLASS_MULT.get((class_year or NO_LEVERAGE_CLASS).lower(), Decimal("1.00"))
     ask = Decimal(str(slot_value)) * cls * talent_multiplier(draft_rank, pool_size)
     return ask.quantize(Decimal("0.01"))
 
@@ -105,7 +109,7 @@ def acceptance_probability(offer, ask, class_year: Optional[str]) -> float:
         return 1.0
     base = (offer / ask - 0.6) / 0.4
     base = max(0.0, min(1.0, base))
-    return base * WILLINGNESS.get((class_year or "senior").lower(), 1.0)
+    return base * WILLINGNESS.get((class_year or NO_LEVERAGE_CLASS).lower(), 1.0)
 
 
 def offer_roll(draft_pick_id: int, offer_no: int) -> float:
@@ -158,24 +162,18 @@ def _set_signing_ask(conn, draft_pick_id: int, player_id: int,
 
 def _class_year_from_contract(conn, player_id: int) -> str:
     """Fallback class from the player's active amateur contract."""
+    from services.college_classes import draft_class
     row = conn.execute(text("""
         SELECT current_level, years, current_year FROM contracts
         WHERE playerID = :pid AND isFinished = 0 AND current_level <= 3
         ORDER BY id DESC LIMIT 1
     """), {"pid": player_id}).first()
     if not row:
-        return "senior"
+        return NO_LEVERAGE_CLASS
     level, years, cy = int(row[0]), int(row[1]), int(row[2])
     if level == 1:
         return "hs_senior"
-    remaining = years - cy
-    if remaining <= 0:
-        return "senior"
-    if remaining == 1:
-        return "junior"
-    if remaining == 2:
-        return "sophomore"
-    return "freshman"
+    return draft_class(years - cy)
 
 
 # ---------------------------------------------------------------------------
@@ -1116,10 +1114,10 @@ def sign_pick(conn, draft_pick_id: int, league_year_id: int,
             "SELECT ask_bonus, class_year FROM draft_signing WHERE draft_pick_id = :p"
         ), {"p": draft_pick_id}).first()
         ask = Decimal(str(ask_row[0] or slot_value))
-        class_year = ask_row[1] or "senior"
+        class_year = ask_row[1] or NO_LEVERAGE_CLASS
     else:
         ask = Decimal(str(row["ask_bonus"]))
-        class_year = row["class_year"] or "senior"
+        class_year = row["class_year"] or NO_LEVERAGE_CLASS
 
     offer_amt = Decimal(str(bonus)) if bonus is not None else slot_value
     if offer_amt < 0:

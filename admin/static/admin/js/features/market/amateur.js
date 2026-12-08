@@ -17,7 +17,7 @@ const SEED_LABELS = {
   intam_contracts: 'INTAM contracts created',
   college_contracts: 'College contracts created',
   total_contracts: 'Total contracts',
-  redshirt_count: 'Redshirt players',
+  redshirt_count: 'Redshirt players (none since five-for-five)',
   details_created: 'Contract detail rows',
   shares_created: 'Team share rows',
   skipped_no_age: 'Skipped (no age)',
@@ -58,6 +58,16 @@ export async function mount(el, ctx) {
       <div class="button-group"><button class="btn btn-primary" data-action="populate">Populate orgs</button></div>
       <div id="am-pop-progress"></div>
       <pre class="result-box mt-2" id="am-pop-result"></pre>
+    </div>
+
+    <div class="card">
+      <h3>College five-for-five</h3>
+      <p class="text-muted small mb-2">One-time move to five seasons of college eligibility with no redshirt (POST /admin/college-five-for-five). Every college contract that never took a redshirt gains a season; a redshirt contract keeps its five and loses the redshirt mark. This year's draft pool is relabelled to match. A contract is only ever converted once, so running it again does nothing. Run <code>migrations/season2_college_five_for_five.sql</code> first.</p>
+      <div class="button-group">
+        <button class="btn btn-secondary" data-action="five-check">Check (dry run)</button>
+        <button class="btn btn-warning" data-action="five-run">Convert</button>
+      </div>
+      <pre class="result-box mt-2" id="am-five-result"></pre>
     </div>`);
 
   const seedProgress = progressWidget(q(el, '#am-seed-progress'));
@@ -79,7 +89,7 @@ export async function mount(el, ctx) {
         ['High School', hs.org, '15-17', hs.pitchers, hs.batters, hs.total, 'USA only, contracts expire at 18'],
         ['INTAM (young)', iy.org, iy.age_range, iy.pitchers, iy.batters, iy.total, 'International, expire at 18'],
         ['INTAM (older)', io.org, io.age_range, io.pitchers, io.batters, io.total, 'International, expire at 23'],
-        ['College', `${col.orgs_available ?? '--'} orgs`, '18-23', col.pitchers, col.batters, col.total, `~20% redshirt (+1yr), target ${col.target_per_org ?? '--'}/org`],
+        ['College', `${col.orgs_available ?? '--'} orgs`, '18-23', col.pitchers, col.batters, col.total, `5 seasons, no redshirt, target ${col.target_per_org ?? '--'}/org`],
       ].map(r => r.map((v, i) => (i >= 3 && i <= 5 ? fmtNum(v) : (v ?? '--'))));
       setHtml(q(el, '#am-breakdown'), raw(simpleTable(['Category', 'Org', 'Age range', 'Pitchers', 'Batters', 'Total', 'Notes'], rows)));
     } finally {
@@ -117,11 +127,31 @@ export async function mount(el, ctx) {
     toast.success('College orgs populated');
   }
 
+  async function fiveForFive(dryRun) {
+    if (!dryRun && !await confirm({ title: 'Convert college to five seasons?', danger: true, confirmLabel: 'Convert',
+      message: 'Adds a season to every college contract that never took a redshirt, clears the redshirt mark from the rest, and relabels the current draft pool. Check the dry run first.' })) return;
+    const d = await api.post(adm('/college-five-for-five'), { dry_run: dryRun }, { admin: true, signal: ctx.signal });
+    const lines = [
+      dryRun ? 'Dry run: nothing was changed.' : 'Converted.',
+      `College contracts ${dryRun ? 'to convert' : 'converted'}: ${fmtNum(d.contracts)}`,
+      `  gain a season: ${fmtNum(d.year_added)}`,
+      `  redshirt mark cleared: ${fmtNum(d.redshirt_cleared)}`,
+      '', 'Class before -> after:',
+      ...Object.entries(d.by_class || {}).sort().map(([k, n]) => `  ${k}: ${fmtNum(n)}`),
+      '', `Draft pool (league year ${d.draft_pool?.league_year_id ?? '--'}): ${fmtNum(d.draft_pool?.relabelled ?? 0)} of ${fmtNum(d.draft_pool?.college_players ?? 0)} college players ${dryRun ? 'would be relabelled as things stand (run it for the final count)' : 'relabelled'}`,
+    ];
+    q(el, '#am-five-result').textContent = lines.join('
+');
+    if (!dryRun) toast.success('College is now five-for-five');
+  }
+
   delegate(el, 'click', '[data-action]', async (e, btn) => {
     try {
       if (btn.dataset.action === 'scan') await scan(btn);
       else if (btn.dataset.action === 'seed') await seed();
       else if (btn.dataset.action === 'populate') await populate();
+      else if (btn.dataset.action === 'five-check') await fiveForFive(true);
+      else if (btn.dataset.action === 'five-run') await fiveForFive(false);
     } catch (err) { if (err && err.name === 'AbortError') return; }
   }, ctx.signal);
 }

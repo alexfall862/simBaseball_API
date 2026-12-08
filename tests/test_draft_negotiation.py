@@ -43,8 +43,11 @@ def test_talent_multiplier_midpoint_and_guards():
 
 # ── bonus ask ─────────────────────────────────────────────────────────────
 
-def test_ask_senior_at_bottom_is_90_pct_of_slot():
-    assert compute_bonus_ask(5_000_000, "senior", 1000, 1000) == Decimal("4500000.00")
+def test_ask_graduate_at_bottom_is_90_pct_of_slot():
+    # A graduate has no college season left to go back to.
+    assert compute_bonus_ask(5_000_000, "graduate", 1000, 1000) == Decimal("4500000.00")
+    # A senior has one, and asks for what a junior used to.
+    assert compute_bonus_ask(5_000_000, "senior", 1000, 1000) == Decimal("5175000.00")
 
 
 def test_ask_freshman_top_pick():
@@ -75,7 +78,8 @@ def test_offer_below_60_pct_never_accepts():
 
 def test_offer_midway_scales_by_willingness():
     # 80% of ask -> base 0.5
-    assert acceptance_probability(80, 100, "senior") == pytest.approx(0.5)
+    assert acceptance_probability(80, 100, "graduate") == pytest.approx(0.5)
+    assert acceptance_probability(80, 100, "senior") == pytest.approx(0.5 * 0.6)
     assert acceptance_probability(80, 100, "junior") == pytest.approx(0.5 * WILLINGNESS["junior"])
     assert acceptance_probability(80, 100, "freshman") == pytest.approx(0.5 * 0.2)
 
@@ -98,11 +102,12 @@ def test_offer_roll_is_deterministic_and_distinct_per_offer():
 # ── class year from remaining eligibility ─────────────────────────────────
 
 def test_class_year_for_remaining():
-    assert class_year_for_remaining(0) == "senior"
-    assert class_year_for_remaining(1) == "junior"
-    assert class_year_for_remaining(2) == "sophomore"
-    assert class_year_for_remaining(3) == "freshman"
-    assert class_year_for_remaining(4) == "freshman"   # redshirt freshman
+    # Five seasons of eligibility: the class is by seasons left after this one.
+    assert class_year_for_remaining(0) == "graduate"
+    assert class_year_for_remaining(1) == "senior"
+    assert class_year_for_remaining(2) == "junior"
+    assert class_year_for_remaining(3) == "sophomore"
+    assert class_year_for_remaining(4) == "freshman"
 
 
 # ── retirement rule ───────────────────────────────────────────────────────

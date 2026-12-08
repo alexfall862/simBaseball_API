@@ -44,14 +44,20 @@ log = logging.getLogger("app")
 AMATEUR_SALARY = Decimal("40000.00")
 HS_LEVEL, INTAM_LEVEL, COLLEGE_LEVEL = 1, 2, 3
 HS_YEARS = 4
-COLLEGE_YEARS = 4
+# Five seasons of college eligibility, no redshirt (services/college_classes.py).
+from services.college_classes import (  # noqa: E402
+    COLLEGE_YEARS, DRAFT_FRESHMAN, DRAFT_GRADUATE, DRAFT_JUNIOR, DRAFT_SENIOR,
+    DRAFT_SOPHOMORE, draft_class, draft_class_sql,
+)
 
-# class_year labels stored on draft_eligible_players / draft_signing
+# class_year labels stored on draft_eligible_players / draft_signing: for a
+# college player, by the seasons he has left after this one.
 CLASS_HS_SENIOR = "hs_senior"
-CLASS_SENIOR = "senior"
-CLASS_JUNIOR = "junior"
-CLASS_SOPHOMORE = "sophomore"
-CLASS_FRESHMAN = "freshman"
+CLASS_GRADUATE = DRAFT_GRADUATE      # his last season: nothing to go back to
+CLASS_SENIOR = DRAFT_SENIOR
+CLASS_JUNIOR = DRAFT_JUNIOR
+CLASS_SOPHOMORE = DRAFT_SOPHOMORE
+CLASS_FRESHMAN = DRAFT_FRESHMAN
 
 
 # ---------------------------------------------------------------------------
@@ -133,14 +139,9 @@ def _pool_insert(conn, league_year_id: int, rows: List[Dict[str, Any]]) -> None:
 
 
 def class_year_for_remaining(remaining_years: int) -> str:
-    """College class from the eligibility remaining AFTER the current season."""
-    if remaining_years <= 0:
-        return CLASS_SENIOR
-    if remaining_years == 1:
-        return CLASS_JUNIOR
-    if remaining_years == 2:
-        return CLASS_SOPHOMORE
-    return CLASS_FRESHMAN
+    """College class from the eligibility remaining AFTER the current season:
+    "graduate" with none left, up to "freshman" with four."""
+    return draft_class(remaining_years)
 
 
 # ---------------------------------------------------------------------------
@@ -209,11 +210,11 @@ def process_amateur_expiries(conn, expiring: Iterable[Dict[str, Any]],
                               "class_year": CLASS_HS_SENIOR})
             summary["hs_to_draft_pool"] += 1
 
-    # -- College seniors: draft pool as seniors (no contract) --
+    # -- College players out of eligibility: draft pool as graduates (no contract) --
     for r in col_rows:
         summary["college_graduated"] += 1
         pool_rows.append({"player_id": int(r["playerID"]), "source": "college",
-                          "class_year": CLASS_SENIOR})
+                          "class_year": CLASS_GRADUATE})
 
     # -- INTAM: re-up until age_out, then leave the pool: kept as a free
     #    agent when good enough (undrafted_keep_ovr), otherwise retired --
@@ -414,12 +415,7 @@ def build_draft_pool(conn, league_year_id: int,
     conn.execute(text(f"""
         INSERT IGNORE INTO draft_eligible_players (player_id, league_year_id, source, class_year)
         SELECT c.playerID, :ly, 'college',
-               CASE
-                   WHEN c.years - c.current_year <= 0 THEN '{CLASS_SENIOR}'
-                   WHEN c.years - c.current_year = 1 THEN '{CLASS_JUNIOR}'
-                   WHEN c.years - c.current_year = 2 THEN '{CLASS_SOPHOMORE}'
-                   ELSE '{CLASS_FRESHMAN}'
-               END
+               {draft_class_sql("c")}
         FROM contracts c
         JOIN contractDetails cd ON cd.contractID = c.id AND cd.year = c.current_year
         JOIN contractTeamShare cts ON cts.contractDetailsID = cd.id AND cts.isHolder = 1
@@ -663,7 +659,7 @@ def retire_undrafted_seniors(conn, league_year_id: int) -> Dict[str, Any]:
         FROM draft_eligible_players dep
         JOIN simbbPlayers p ON p.id = dep.player_id
         WHERE dep.league_year_id = :ly AND dep.source = 'college'
-          AND dep.class_year = '{CLASS_SENIOR}'
+          AND dep.class_year IN ('{CLASS_GRADUATE}', '{CLASS_SENIOR}')
           AND NOT EXISTS (SELECT 1 FROM contracts c
                           WHERE c.playerID = dep.player_id AND c.isFinished = 0)
           AND NOT EXISTS (SELECT 1 FROM player_retirements r

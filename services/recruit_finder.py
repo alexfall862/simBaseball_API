@@ -32,7 +32,7 @@ PASSED_MODES = ("hide", "only", "all")
 # this tier up (by carry-over from the positions he has played).
 CARRY_OVER_TIER = "Capable"
 POSITION_GROUPS = ["P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF"]
-CLASSES = ["FR", "SO", "JR", "SR"]
+CLASSES = ["FR", "SO", "JR", "SR", "GR"]
 
 _INSTALLED = False
 
@@ -208,10 +208,10 @@ def strip_private(players: Iterable[Dict[str, Any]]) -> None:
             row.pop("score", None)
 
 
-def class_of(current_year: int, is_extension: bool) -> str:
-    """FR/SO/JR/SR from a college contract (a redshirt year does not count)."""
-    index = max(int(current_year) - 1, 1) if is_extension else int(current_year)
-    return CLASSES[min(max(index, 1), 4) - 1]
+def class_of(years: int, current_year: int) -> str:
+    """FR to GR from a college contract, by the seasons it has left of five."""
+    from services.college_classes import class_abbrev
+    return class_abbrev(years, current_year)
 
 
 def needs_table(roster: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -410,7 +410,7 @@ def roster_needs(conn, org_id: int, league_year_id: int) -> Dict[str, Any]:
     listed = _listed_positions(conn, [int(r["playerID"]) for r in rows])
     roster = [{
         "position": listed.get(int(r["playerID"])) or ("P" if r["ptype"] == "Pitcher" else ""),
-        "class": class_of(r["current_year"], bool(r["isExtension"])),
+        "class": class_of(r["years"], r["current_year"]),
         "leaving": int(r["current_year"]) >= int(r["years"]),
     } for r in rows]
     signed = conn.execute(text(

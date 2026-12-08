@@ -528,62 +528,12 @@ def activate_from_ir(conn, contract_id: int, league_year_id: int,
 
 def apply_redshirt(conn, contract_id: int, league_year_id: int,
                    executed_by: str = None) -> Dict[str, Any]:
-    """Redshirt a (college) player.
+    """Always refused. College moved to five seasons of eligibility for
+    everyone (services/college_classes.py), so there is nothing left to
+    redshirt for. The route stays so an older interface gets a plain answer.
+    Past redshirts remain in the transaction log."""
+    raise ValueError("Redshirts are gone: every college player now has five seasons")
 
-    Mirrors the seeded redshirt model where a redshirt is a contract with
-    ``isExtension = 1`` and one extra year of length (CBL-06). Flags the
-    contract as a redshirt and extends its remaining length by one year so the
-    player preserves a year of eligibility. Rejected if already redshirted.
-    """
-    t = _tables_from_conn(conn)
-    c = _get_contract_or_raise(conn, contract_id)
-
-    if c["isFinished"]:
-        raise ValueError("Cannot redshirt a finished contract")
-    if c.get("isExtension"):
-        raise ValueError("Player is already redshirted")
-
-    org_id = _get_holder_org(conn, contract_id)
-    if org_id is None:
-        raise ValueError("No holder org found for this contract")
-
-    old_years = int(c.get("years") or 0)
-    new_years = old_years + 1
-
-    conn.execute(
-        update(t["contracts"])
-        .where(t["contracts"].c.id == contract_id)
-        .values(isExtension=1, years=new_years)
-    )
-
-    tx_id = _log_transaction(
-        conn,
-        transaction_type="redshirt",
-        league_year_id=league_year_id,
-        primary_org_id=org_id,
-        contract_id=contract_id,
-        player_id=c["playerID"],
-        details={"years_from": old_years, "years_to": new_years},
-        executed_by=executed_by,
-    )
-
-    return {
-        "transaction_id": tx_id,
-        "contract_id": contract_id,
-        "player_id": c["playerID"],
-        "is_redshirt": True,
-        "years": new_years,
-        "player": {
-            **_get_player_summary(conn, c["playerID"]),
-            "current_level": c["current_level"],
-            "on_ir": bool(c.get("onIR") or 0),
-        },
-    }
-
-
-# ---------------------------------------------------------------------------
-# 2b. Release
-# ---------------------------------------------------------------------------
 
 def release_player(conn, contract_id: int, org_id: int,
                    league_year_id: int, executed_by: str = None) -> Dict[str, Any]:
