@@ -1406,3 +1406,61 @@ def admin_report_org_detail(org_id: int):
     except Exception as e:
         log.exception("admin report org-detail error")
         return jsonify(error="server_error", message=str(e)), 500
+
+
+# ---------------------------------------------------------------------------
+# The recruit finder: passing on a recruit, and a program's roster needs
+# (services/recruit_finder.py). The finder's rows come from
+# GET /scouting/college-pool?finder=1.
+# ---------------------------------------------------------------------------
+
+def _finder_call(build, *, write=False):
+    try:
+        engine = get_engine()
+        with (engine.begin() if write else engine.connect()) as conn:
+            return jsonify(build(conn)), 200
+    except ValueError as e:
+        return jsonify(error="validation_error", message=str(e)), 400
+    except SQLAlchemyError:
+        log.exception("recruit finder: database error")
+        return jsonify(error="database_error", message="Database error"), 500
+
+
+@recruiting_bp.post("/recruiting/pass")
+def pass_add():
+    """A program passes on a recruit: its finder stops showing him.
+    Body: org_id, league_year_id, player_id, created_by?"""
+    from services import recruit_finder
+    data = request.get_json(silent=True) or {}
+    org_id, league_year_id, player_id = (data.get("org_id"), data.get("league_year_id"),
+                                         data.get("player_id"))
+    if not all([org_id, league_year_id, player_id]):
+        return jsonify(error="missing_param",
+                       message="org_id, league_year_id, and player_id required"), 400
+    if not is_college_org(org_id):
+        return jsonify(error="validation_error", message="Only college orgs recruit"), 400
+    return _finder_call(lambda conn: recruit_finder.add_pass(
+        conn, org_id, league_year_id, player_id, data.get("created_by")), write=True)
+
+
+@recruiting_bp.delete("/recruiting/pass/<int:org_id>/<int:player_id>")
+def pass_remove(org_id: int, player_id: int):
+    """Take back a pass. Query: league_year_id (required)."""
+    from services import recruit_finder
+    league_year_id = request.args.get("league_year_id", type=int)
+    if not league_year_id:
+        return jsonify(error="missing_param", message="league_year_id is required"), 400
+    return _finder_call(lambda conn: recruit_finder.remove_pass(
+        conn, org_id, league_year_id, player_id), write=True)
+
+
+@recruiting_bp.get("/recruiting/needs/<int:org_id>")
+def roster_needs(org_id: int):
+    """A program's roster by position and class. Query: league_year_id (required)."""
+    from services import recruit_finder
+    league_year_id = request.args.get("league_year_id", type=int)
+    if not league_year_id:
+        return jsonify(error="missing_param", message="league_year_id is required"), 400
+    if not is_college_org(org_id):
+        return jsonify(error="validation_error", message="Only college orgs recruit"), 400
+    return _finder_call(lambda conn: recruit_finder.roster_needs(conn, org_id, league_year_id))

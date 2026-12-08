@@ -765,6 +765,18 @@ def api_college_pool():
         # or if any generated-stat / star_rating filters are active
         needs_python_pass = py_sort_key is not None or len(py_filters) > 0
 
+        # The recruit finder (?finder=1): each recruit's recruitment status
+        # and defensive familiarity, with filters and sorts on them
+        # (services/recruit_finder.py). It works on the whole pool.
+        from services import recruit_finder
+        finder = (request.args.get("finder") == "1"
+                  and request.args.get("league_year_id", type=int) is not None)
+        finder_sort = request.args.get("sort") if finder else None
+        if finder_sort not in recruit_finder.SORTS:
+            finder_sort = None
+        needs_python_pass = needs_python_pass or finder
+        finder_meta = {}
+
         # Build column selection
         scouting_cols = _get_scouting_columns()
         select_cols = [
@@ -879,9 +891,30 @@ def api_college_pool():
                     ),
                     reverse=reverse,
                 )
-            elif sql_order is not None:
+            elif sql_order is not None and not finder:
                 # Filters active but SQL sort — data is already ordered
                 pass
+
+            if finder:
+                # Hide what the program has not scouted across the whole
+                # pool first, so nothing below orders or filters on a value
+                # the program cannot see. (The pool was read by last name.)
+                _apply_pool_fuzz(players_list, viewing_org_id, "hs")
+                if py_sort_key is None and finder_sort is None:
+                    sort_name = request.args.get("sort", "lastname")
+                    if sort_name in POT_SORT_FIELDS or (
+                            sort_name in ALLOWED_SORTS and not sort_name.endswith("_base")):
+                        recruit_finder.column_sort(players_list, sort_name, reverse)
+                with engine.connect() as finder_conn:
+                    players_list = recruit_finder.apply(
+                        finder_conn, players_list, viewing_org_id,
+                        request.args.get("league_year_id", type=int),
+                        request.args, finder_sort, reverse,
+                    )
+                    finder_meta = {
+                        "areas": recruit_finder.pool_areas(finder_conn, USHS_ORG_ID, age),
+                        "pass_installed": recruit_finder.installed(finder_conn),
+                    }
 
             # Total reflects post-filter count
             total = len(players_list)
@@ -891,7 +924,10 @@ def api_college_pool():
             players_list = players_list[start:start + per_page]
 
         # Apply fog-of-war fuzz for HS pool
-        if viewing_org_id:
+        if finder:
+            # Already hidden above, before sorting.
+            recruit_finder.strip_private(players_list)
+        elif viewing_org_id:
             _apply_pool_fuzz(players_list, viewing_org_id, "hs")
 
         pages = math.ceil(total / per_page) if per_page else 1
@@ -903,6 +939,7 @@ def api_college_pool():
             pages=pages,
             age_counts=age_counts,
             players=players_list,
+            **finder_meta,
         ), 200
 
     except SQLAlchemyError as e:
