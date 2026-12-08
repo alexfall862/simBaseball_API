@@ -448,7 +448,7 @@ def _ensure_league_years_column(conn, column: str, ddl: str) -> None:
 # Weeks of injury recovery credited over the offseason (end_regular_season).
 # The offseason never advances weeks, so without this a 20-week injury at
 # season end would still be 20 weeks at next year's week 1.
-OFFSEASON_INJURY_WEEKS = 16
+OFFSEASON_INJURY_WEEKS = 20
 
 
 def end_regular_season(league_year_id: int, force: bool = False) -> Dict[str, Any]:
