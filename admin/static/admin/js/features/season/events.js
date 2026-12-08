@@ -82,7 +82,7 @@ async function mountAwards(sec, { signal, ly }) {
       <div id="aw-board"></div>
     </div>
     <div class="card">
-      <div class="card-head"><div><h3>Champions' crown</h3><p class="card-sub text-muted">The World Series winners' crown. Each champion adds one item, so upload one version per season: a PNG or WebP with a transparent background, at most 2 MB (about 512 px square is plenty). It is stored for the league year selected above (the season the title was won). The champion club switches it on for its own players from the interface's Awards page.</p></div></div>
+      <div class="card-head"><div><h3>Champions' crown</h3><p class="card-sub text-muted">The World Series winners' crown. Each champion adds one item, so upload one version per season: a PNG or WebP with a transparent background, at most 2 MB (about 512 px square is plenty). It is stored for the league year selected above (the season the title was won). The crown is worn through the season after the title (the 2026 champions wear it in 2027) until the next World Series is won. The champion club switches it on for its own players from the interface's Awards page, or switch it here.</p></div></div>
       <div id="crown-current" class="mb-1"></div>
       <div class="form-grid">
         <div class="form-group"><label for="crown-file">Artwork for the selected league year</label><input type="file" id="crown-file" accept="image/png,image/webp"></div>
@@ -199,22 +199,40 @@ async function mountAwards(sec, { signal, ly }) {
     } catch (e) { setStatus(`Error: ${e.message}`); }
   }
 
+  let crown = null;   // the reigning crown, as last read
+
   async function loadCrown() {
     const box = $('crown-current');
+    crown = null;
     try {
       const d = await api.get(v1('/awards/crown'), { signal, quiet: true });
       if (!d.installed) { setHtml(box, '<span class="text-muted">Not set up: apply migrations/season2_champion_crown.sql.</span>'); return; }
       const c = d.crown;
+      crown = c;
       if (!c) { setHtml(box, '<span class="text-muted">No World Series champion is recorded yet.</span>'); return; }
       const art = c.image
         ? (c.image.league_year_id === c.league_year_id ? `artwork uploaded for ${c.league_year}` : `no ${c.league_year} artwork yet, showing the ${c.image.league_year} version`)
         : 'no artwork uploaded';
       const img = c.image ? `<div class="mt-1"><img src="${esc(v1(c.image.path))}" alt="The ${esc(c.image.league_year)} crown" height="96"></div>` : '';
-      setHtml(box, raw(`<div>Reigning champion: <strong>${esc(c.team_abbrev)}</strong> (${esc(c.league_year)}). Shown on players: ${c.enabled ? 'on' : 'off'}; ${esc(c.player_ids.length)} players wear it; ${esc(art)}.</div>${img}`));
+      const toggle = `<button class="btn btn-sm ${c.enabled ? 'btn-secondary' : 'btn-primary'}" data-action="crown-toggle">${c.enabled ? 'Turn off for players' : 'Turn on for players'}</button>`;
+      setHtml(box, raw(`<div class="row between"><div>Reigning champion: <strong>${esc(c.team_abbrev)}</strong> (${esc(c.league_year)} title, worn until the next World Series is won). Shown on players: ${c.enabled ? badge('On', 'success') : badge('Off')}; ${esc(c.player_ids.length)} players wear it; ${esc(art)}.</div>${toggle}</div>${img}`));
     } catch (e) {
       if (e && e.name === 'AbortError') return;
       setHtml(box, html`<span class="text-danger">${e.message}</span>`);
     }
+  }
+
+  async function toggleCrown() {
+    if (!crown) return;
+    const next = !crown.enabled;
+    const status = $('crown-status');
+    status.textContent = next ? 'Turning the crown on…' : 'Turning the crown off…';
+    try {
+      await api.post(v1('/awards/crown/display'), { org_id: crown.org_id, enabled: next }, { admin: true });
+      status.textContent = `The crown is ${next ? 'on' : 'off'} for ${crown.team_abbrev}'s players.`;
+      toast.success(`Crown ${next ? 'on' : 'off'} for ${crown.team_abbrev}`);
+      await loadCrown();
+    } catch (e) { status.textContent = `Error: ${e.message}`; }
   }
 
   async function uploadCrown() {
@@ -252,6 +270,7 @@ async function mountAwards(sec, { signal, ly }) {
       else if (a === 'refresh') await loadBoard();
       else if (a === 'sync') await syncPostseason();
       else if (a === 'crown-upload') await uploadCrown();
+      else if (a === 'crown-toggle') await toggleCrown();
       else if (a === 'revoke') {
         if (!await confirm({ title: `Revoke ${btn.dataset.label}?`, danger: true, confirmLabel: 'Revoke' })) return;
         await api.del(v1(`/awards/${btn.dataset.id}`));

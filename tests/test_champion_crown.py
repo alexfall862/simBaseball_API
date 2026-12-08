@@ -225,3 +225,14 @@ def test_artwork_is_stored_checked_and_handed_down(ctx):
     assert crown.get_image(conn, champ["league_year_id"]) == (WEBP, "image/webp")
     # Uploading artwork does not switch the crown on.
     assert crown.get_crown(conn)["crown"]["enabled"] is False
+
+
+def test_an_admin_may_switch_it_for_the_champion(client, monkeypatch):
+    monkeypatch.setenv("ORG_TOKEN_MODE", "enforce")
+    monkeypatch.setenv("ADMIN_PASSWORD", "pw")
+    called = []
+    monkeypatch.setattr(crown, "set_enabled", lambda conn, org, on: called.append((org, on)) or {})
+    r = client.post("/api/v1/awards/crown/display", json={"org_id": 19, "enabled": True},
+                    headers={"X-Admin-Password": "pw"})
+    assert r.status_code == 200
+    assert called == [(19, True)]
