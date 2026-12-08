@@ -67,6 +67,14 @@ def test_a_trade_touches_mlb_by_the_level_recorded_then_the_level_now():
     assert T.trade_moves_mlb(old, 1, {10: 9})["touches_mlb"] is True
 
 
+def test_the_rotation_is_the_slotted_candidates_in_turn_order():
+    candidates = [{"player_id": 7, "slot": 3}, {"player_id": 8, "slot": 4}, {"player_id": 5, "slot": 1},
+                  {"player_id": 99, "slot": None}]            # a spot starter
+    assert T.rotation_turns(candidates) == [{"player_id": 7, "slot": 3}, {"player_id": 8, "slot": 4},
+                                            {"player_id": 5, "slot": 1}]
+    assert T.rotation_turns([{"player_id": 1, "slot": None}]) == []     # no rotation set
+
+
 def test_staff_seats_ignore_empty_and_computer_run_seats():
     assert S.holder("  alex ") == "alex"
     for empty in (None, "", "AI", "ai", " none "):

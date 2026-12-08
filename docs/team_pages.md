@@ -133,8 +133,17 @@ opposing pitcher's hand unknown, a platoon plan uses its default side.
 { "team_id": 1, "week": 9,
   "starting_pitcher": { "player_id": 101, "name": "...", "ptype": "Pitcher" },
   "lineup": [ { "player_id": 100, "name": "...", "ptype": "Position", "order": 1, "position": "CF" } ],
-  "bench": [ { "player_id": 102, "name": "...", "ptype": "Position" } ] }
+  "bench": [ { "player_id": 102, "name": "...", "ptype": "Position" } ],
+  "rotation": [ { "player_id": 101, "name": "...", "ptype": "Pitcher", "slot": 3, "turn": 1,
+                  "starts_next": true } ],
+  "rotation_set": true }
 ```
+
+`rotation` is the club's set rotation in the order its turns come, the pitcher
+whose turn it is first. `starts_next` marks the projected starter; when nobody
+is marked, the man whose turn it is is too tired and a spot starter goes.
+`rotation_set` is false (and the list empty) when the club has set no rotation
+and the engine picks a starter by itself.
 
 A club with nobody to field returns empty lists, `starting_pitcher: null`,
 and a `reason`.

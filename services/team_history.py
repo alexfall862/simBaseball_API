@@ -509,6 +509,16 @@ POSITION_LABELS = {"c": "C", "fb": "1B", "sb": "2B", "tb": "3B", "ss": "SS",
                    "lf": "LF", "cf": "CF", "rf": "RF", "dh": "DH"}
 
 
+def rotation_turns(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    The club's set rotation from the starter pick's candidates, in the order
+    its turns come. A candidate without a slot is a spot starter or, when
+    the club has set no rotation, any pitcher: neither is a turn.
+    """
+    return [{"player_id": int(c["player_id"]), "slot": int(c["slot"])}
+            for c in candidates if c.get("slot") is not None]
+
+
 def projected_lineup(conn, team_id: int, league_year_id: int, week: int) -> Dict[str, Any]:
     """
     The lineup the game engine would field for the club today, from its
@@ -524,7 +534,7 @@ def projected_lineup(conn, team_id: int, league_year_id: int, week: int) -> Dict
     if level is None:
         raise ValueError("No team %s" % team_id)
     empty = {"team_id": int(team_id), "week": int(week), "starting_pitcher": None,
-             "lineup": [], "bench": []}
+             "lineup": [], "bench": [], "rotation": [], "rotation_set": False}
     try:
         rotation = pick_starting_pitcher(conn, int(team_id), int(league_year_id))
     except ValueError:
@@ -541,8 +551,9 @@ def projected_lineup(conn, team_id: int, league_year_id: int, week: int) -> Dict
         return {**empty, "reason": "The club has nobody on its roster."}
     fielded = {int(pid): code for code, pid in (side.get("defense") or {}).items()
                if pid is not None and code in POSITION_LABELS}
+    turns = rotation_turns(rotation.get("candidates") or [])
     names = _names(conn, list(side.get("lineup") or []) + [int(side["starting_pitcher_id"])]
-                   + list(side.get("bench") or []))
+                   + list(side.get("bench") or []) + [t["player_id"] for t in turns])
 
     def who(pid):
         return {"player_id": int(pid), **names.get(int(pid), {"name": "Player %d" % pid})}
@@ -555,4 +566,9 @@ def projected_lineup(conn, team_id: int, league_year_id: int, week: int) -> Dict
                    for index, pid in enumerate(side.get("lineup") or [])],
         "bench": [who(pid) for pid in side.get("bench") or []
                   if (names.get(int(pid)) or {}).get("ptype") != "Pitcher"],
+        # The rotation in the order its turns come, the man whose turn it is first.
+        "rotation": [{**who(t["player_id"]), "slot": t["slot"], "turn": index + 1,
+                      "starts_next": t["player_id"] == int(side["starting_pitcher_id"])}
+                     for index, t in enumerate(turns)],
+        "rotation_set": bool(turns),
     }
