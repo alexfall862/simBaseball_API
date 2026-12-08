@@ -54,7 +54,7 @@ All are GETs and need a signed-in user like every other route.
             "team_nickname": "...", "team_level": 9, "conference": "NL", "division": "East",
             "color_one": "#...", "color_two": "#...", "color_three": "#...",
             "ballpark_name": "...", "ballpark_attendance": 41922 },
-  "affiliates": [ { "...same shape...": "team_level 8 down to 4" } ],
+  "affiliates": [ { "...same shape as team, plus...": "", "season": "the level's latest season row, or null" } ],
   "staff": {
     "current": { "owner": "alex", "gm": null, "manager": null, "scout": null },
     "history": [ { "id": 3, "league_year_id": 4, "league_year": 2027, "role": "owner",

@@ -184,8 +184,10 @@ def _seasons(conn) -> Dict[int, Dict[str, Any]]:
             for r in rows}
 
 
-def _records(conn, level: int) -> Dict[int, List[Dict[str, Any]]]:
-    """Every team's regular-season record at a level, by season id."""
+def _records(conn, level: int, season_id: Optional[int] = None) -> Dict[int, List[Dict[str, Any]]]:
+    """Every team's regular-season record at a level, by season id: every
+    season, or the one given."""
+    only = "" if season_id is None else " AND season = :season"
     rows = conn.execute(text("""
         SELECT x.season, x.team_id,
                SUM(CASE WHEN x.mine > x.theirs THEN 1 ELSE 0 END) AS wins,
@@ -194,14 +196,14 @@ def _records(conn, level: int) -> Dict[int, List[Dict[str, Any]]]:
         FROM (
             SELECT season, home_team_id AS team_id, home_score AS mine, away_score AS theirs
             FROM game_results WHERE league_level = :lvl AND game_type = 'regular'
-              AND game_outcome <> 'CANCELLED'
+              AND game_outcome <> 'CANCELLED'%(only)s
             UNION ALL
             SELECT season, away_team_id AS team_id, away_score AS mine, home_score AS theirs
             FROM game_results WHERE league_level = :lvl AND game_type = 'regular'
-              AND game_outcome <> 'CANCELLED'
+              AND game_outcome <> 'CANCELLED'%(only)s
         ) x
         GROUP BY x.season, x.team_id
-    """), {"lvl": int(level)}).mappings().all()
+    """ % {"only": only}), {"lvl": int(level), "season": season_id}).mappings().all()
     by_season: Dict[int, List[Dict[str, Any]]] = {}
     for r in rows:
         by_season.setdefault(int(r["season"]), []).append(dict(r))
@@ -215,8 +217,9 @@ def _team_groups(conn, level: int) -> Dict[int, Tuple[Any, Any]]:
     return {int(r[0]): (r[1], r[2]) for r in rows}
 
 
-def season_rows(conn, team: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Every season the club has a record in, newest first."""
+def season_rows(conn, team: Dict[str, Any], latest_only: bool = False) -> List[Dict[str, Any]]:
+    """Every season the club has a record in, newest first; or only the
+    level's latest season, for an affiliate's line."""
     level = int(team["team_level"])
     team_id = int(team["id"])
     seasons = _seasons(conn)
@@ -229,8 +232,15 @@ def season_rows(conn, team: Dict[str, Any]) -> List[Dict[str, Any]]:
     for s in series:
         series_by_year.setdefault(int(s["league_year_id"]), []).append(dict(s))
 
+    latest = None
+    if latest_only:
+        latest = conn.execute(text(
+            "SELECT MAX(season) FROM game_results WHERE league_level = :lvl AND game_type = 'regular'"),
+            {"lvl": level}).scalar()
+        if latest is None:
+            return []
     out = []
-    for season_id, records in _records(conn, level).items():
+    for season_id, records in _records(conn, level, None if latest is None else int(latest)).items():
         mine = next((r for r in records if int(r["team_id"]) == team_id), None)
         if not mine or season_id not in seasons:
             continue
@@ -384,7 +394,9 @@ def org_page(conn, org_id: int) -> Dict[str, Any]:
     return {
         "org_id": int(org_id), "org_abbrev": org["org_abbrev"],
         "league": "college" if college else "mlb",
-        "team": main, "affiliates": [t for t in teams if t["id"] != main["id"]],
+        "team": main,
+        "affiliates": [{**t, "season": next(iter(season_rows(conn, t, latest_only=True)), None)}
+                       for t in teams if t["id"] != main["id"]],
         "staff": {"current": seats, "history": staff_history.terms_for_org(conn, org_id),
                   "recorded": staff_history.installed(conn),
                   "labels": staff_history.ROLE_LABELS},

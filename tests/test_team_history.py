@@ -191,6 +191,11 @@ def test_a_season_row_has_the_record_finish_and_postseason(conn):
     assert season["finish"] == {"place": 1, "of": 3, "games_back": 0.0}
     assert season["postseason"]["result"] == "Lost in Championship Series"
     assert page["titles"] == []
+    # The affiliate has no games: no line.
+    assert page["affiliates"][0]["season"] is None
+    club = {"id": 1, "team_level": 9}
+    (latest,) = T.season_rows(conn, club, latest_only=True)
+    assert (latest["wins"], latest["losses"]) == (2, 1)
 
 
 def test_the_page_lists_awards_leaders_drafts_payroll_and_staff(conn):
