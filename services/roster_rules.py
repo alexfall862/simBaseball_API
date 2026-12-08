@@ -308,6 +308,7 @@ def _scouted(conn, viewing_org_id: int, *, org_abbrev: Optional[str] = None,
                for row in rows]
     players = _apply_fog_of_war(conn, players, rows, int(viewing_org_id),
                                 dist_by_level, col_cats, weights)
+    listed = _listed_positions(conn, [int(row._mapping["id"]) for row in rows])
     out = []
     for row, player in zip(rows, players):
         m = row._mapping
@@ -319,7 +320,8 @@ def _scouted(conn, viewing_org_id: int, *, org_abbrev: Optional[str] = None,
             "name": ("%s %s" % (bio.get("firstname") or "", bio.get("lastname") or "")).strip(),
             "age": bio.get("age"),
             "ptype": bio.get("ptype"),
-            "position": player.get("listed_position") or bio.get("listed_position"),
+            "position": (listed.get(int(m["id"])) or player.get("listed_position")
+                         or bio.get("listed_position")),
             "bats": bio.get("bat_hand"), "throws": bio.get("pitch_hand"),
             "overall": player.get("displayovr"),
             "org_id": int(m["org_id"]), "org_abbrev": m["org_abbrev"],
@@ -332,6 +334,22 @@ def _scouted(conn, viewing_org_id: int, *, org_abbrev: Optional[str] = None,
             "salary": detail.get("salary_for_org"),
         })
     return out
+
+
+def _listed_positions(conn, player_ids: List[int]) -> Dict[int, str]:
+    """Where each player is listed to play this league year ("SS", "RP")."""
+    if not player_ids:
+        return {}
+    from services.listed_position import POSITION_DISPLAY
+    try:
+        rows = conn.execute(text(
+            "SELECT lp.player_id, lp.position_code FROM player_listed_position lp "
+            "WHERE lp.league_year_id = (SELECT current_league_year_id FROM league_state LIMIT 1) "
+            "AND lp.player_id IN (%s)" % ", ".join(str(int(i)) for i in player_ids))).all()
+    except Exception as e:  # noqa: BLE001  (positions are context, not a rule)
+        log.warning("roster rules: listed positions unavailable: %s", e)
+        return {}
+    return {int(r[0]): POSITION_DISPLAY.get(r[1], r[1]) for r in rows}
 
 
 def _org_abbrev(conn, org_id: int) -> str:
