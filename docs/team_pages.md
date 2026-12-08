@@ -148,6 +148,45 @@ and the engine picks a starter by itself.
 A club with nobody to field returns empty lists, `starting_pitcher: null`,
 and a `reason`.
 
+### `GET /api/v1/team-pages/payrolls`
+
+Every MLB organization's salary this season, shares included (the same sum
+each organization's page shows as `payroll`), most first. Clubs that pay the
+same share a place. The Finances page ranks a club's payroll with it.
+
+```json
+{ "count": 30,
+  "clubs": [ { "org_id": 12, "org_abbrev": "NYM", "payroll": 251000000.0, "rank": 1 } ] }
+```
+
+### `GET /api/v1/team-pages/game/<game_id>/preview`
+
+Who should play in a game not yet played, from each club's gameplan as it
+stands. For each side: the probable starter, and the lineup the engine's own
+builder fields against the other side's starter's hand. Read-only, like the
+projected lineup; only names, positions and order go out.
+
+The probable starter is found by counting the club's games still to play
+before this one (earlier weeks, then days, then ids): none, and it is whoever
+the engine would start today (`basis: "next"`, rest and spot starts
+included); otherwise the rotation turn the game falls on (`"rotation"`). A
+club with no set rotation has the engine choose on the day, so today's choice
+stands in (`"unset"`).
+
+```json
+{ "game_id": 5012, "season_week": 9, "season_subweek": "c", "played": false,
+  "league_year_id": 2,
+  "home": { "team_id": 1,
+            "starting_pitcher": { "player_id": 101, "name": "...", "ptype": "Pitcher", "throws": "L" },
+            "lineup": [ { "player_id": 100, "name": "...", "ptype": "Position", "order": 1, "position": "CF" } ],
+            "basis": "rotation", "games_before": 2, "vs_hand": "R" },
+  "away": { "...": "the same" } }
+```
+
+A played game answers `{ "played": true, "home": null, "away": null }`: its
+box score has the real lineups. A side with no pitchers has
+`starting_pitcher: null`, an empty lineup and a `reason`.
+
 ## Admin routes
 
 Under the admin session (`/admin`):

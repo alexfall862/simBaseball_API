@@ -47,7 +47,18 @@ GET /api/v1/playoffs/bracket/{league_year_id}/{league_level}
         "winner": {                   // null if series not yet decided
           "id": 101,
           "abbrev": "NYY"
-        }
+        },
+        // The series' games in order, played or still to play (added 2026-12-07).
+        // Matched by team pair and week window, as the series' wins are counted.
+        "games": [
+          {
+            "game_id": 9001, "game_number": 1,
+            "season_week": 50, "season_subweek": "a",
+            "home_team_id": 101, "away_team_id": 115,
+            "played": true, "home_score": 5, "away_score": 3,
+            "winning_team_id": 101, "game_outcome": "HOME_WIN"
+          }
+        ]
       }
       // ... more series in this round
     ],
