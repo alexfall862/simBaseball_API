@@ -150,7 +150,8 @@ def conn(monkeypatch):
                        "(2, 'PHI', 'mlb', NULL, NULL, NULL, NULL, NULL), (3, 'ATL', 'mlb', NULL, NULL, NULL, NULL, NULL)"))
         c.execute(text("INSERT INTO teams (id, orgID, team_abbrev, team_level, conference, division) VALUES "
                        "(1, 1, 'NYM', 9, 'NL', 'East'), (2, 2, 'PHI', 9, 'NL', 'East'), "
-                       "(3, 3, 'ATL', 9, 'NL', 'East'), (11, 1, 'SYR', 8, NULL, NULL)"))
+                       "(3, 3, 'ATL', 9, 'NL', 'East'), (11, 1, 'SYR', 8, NULL, NULL), "
+                       "(12, 1, 'NYU', 4, NULL, NULL), (90, 1, 'USA', 99, NULL, NULL)"))
         c.execute(text("INSERT INTO seasons VALUES (1, 2026)"))
         c.execute(text("INSERT INTO league_years VALUES (1, 2026), (4, 2027)"))
         c.execute(text("INSERT INTO league_state VALUES (4)"))
@@ -183,6 +184,7 @@ def conn(monkeypatch):
 
 def test_a_season_row_has_the_record_finish_and_postseason(conn):
     page = T.org_page(conn, 1)
+    # Neither the unassigned level nor a national team filed under the organization is an affiliate.
     assert page["team"]["team_abbrev"] == "NYM" and [a["team_abbrev"] for a in page["affiliates"]] == ["SYR"]
     (season,) = page["seasons"]
     # NYM: beat PHI 5-3, lost to PHI 2-4, beat ATL 6-1; a cancelled game does not count.

@@ -164,13 +164,20 @@ def _org(conn, org_id: int) -> Dict[str, Any]:
     return dict(row)
 
 
+# The levels an organization's own clubs play at: college, unassigned, the
+# minors and MLB. National and All-Star teams are filed under an organization
+# but are not its clubs.
+CLUB_LEVELS = (3, 4, 5, 6, 7, 8, 9)
+UNASSIGNED_LEVEL = 4
+
+
 def _teams(conn, org_id: int) -> List[Dict[str, Any]]:
     rows = conn.execute(text("""
         SELECT id, team_abbrev, team_city, team_name, team_nickname, team_level,
                conference, division, color_one, color_two, color_three,
                ballpark_name, ballpark_attendance
-        FROM teams WHERE orgID = :o ORDER BY team_level DESC
-    """), {"o": int(org_id)}).mappings().all()
+        FROM teams WHERE orgID = :o AND team_level IN (%s) ORDER BY team_level DESC
+    """ % ", ".join(str(level) for level in CLUB_LEVELS)), {"o": int(org_id)}).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -395,8 +402,10 @@ def org_page(conn, org_id: int) -> Dict[str, Any]:
         "org_id": int(org_id), "org_abbrev": org["org_abbrev"],
         "league": "college" if college else "mlb",
         "team": main,
+        # Unassigned plays no games: it is no affiliate.
         "affiliates": [{**t, "season": next(iter(season_rows(conn, t, latest_only=True)), None)}
-                       for t in teams if t["id"] != main["id"]],
+                       for t in teams
+                       if t["id"] != main["id"] and int(t["team_level"]) != UNASSIGNED_LEVEL],
         "staff": {"current": seats, "history": staff_history.terms_for_org(conn, org_id),
                   "recorded": staff_history.installed(conn),
                   "labels": staff_history.ROLE_LABELS},
