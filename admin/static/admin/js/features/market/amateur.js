@@ -140,8 +140,7 @@ export async function mount(el, ctx) {
       ...Object.entries(d.by_class || {}).sort().map(([k, n]) => `  ${k}: ${fmtNum(n)}`),
       '', `Draft pool (league year ${d.draft_pool?.league_year_id ?? '--'}): ${fmtNum(d.draft_pool?.relabelled ?? 0)} of ${fmtNum(d.draft_pool?.college_players ?? 0)} college players ${dryRun ? 'would be relabelled as things stand (run it for the final count)' : 'relabelled'}`,
     ];
-    q(el, '#am-five-result').textContent = lines.join('
-');
+    q(el, '#am-five-result').textContent = lines.join('\n');
     if (!dryRun) toast.success('College is now five-for-five');
   }
 
