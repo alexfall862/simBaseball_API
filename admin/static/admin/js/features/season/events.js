@@ -80,6 +80,15 @@ async function mountAwards(sec, { signal, ly }) {
           <button class="btn btn-sm btn-secondary" data-action="refresh">Refresh</button>
         </div></div>
       <div id="aw-board"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h3>Champions' crown</h3><p class="card-sub text-muted">The World Series winners' crown. Each champion adds one item, so upload one version per season: a PNG or WebP with a transparent background, at most 2 MB (about 512 px square is plenty). It is stored for the league year selected above (the season the title was won). The champion club switches it on for its own players from the interface's Awards page.</p></div></div>
+      <div id="crown-current" class="mb-1"></div>
+      <div class="form-grid">
+        <div class="form-group"><label for="crown-file">Artwork for the selected league year</label><input type="file" id="crown-file" accept="image/png,image/webp"></div>
+      </div>
+      <div class="button-group"><button class="btn btn-primary" data-action="crown-upload">Upload crown</button></div>
+      <div id="crown-status" class="small text-muted mt-1"></div>
     </div>`);
 
   const st = { types: [], selected: null, hits: [], debounce: null };
@@ -190,6 +199,42 @@ async function mountAwards(sec, { signal, ly }) {
     } catch (e) { setStatus(`Error: ${e.message}`); }
   }
 
+  async function loadCrown() {
+    const box = $('crown-current');
+    try {
+      const d = await api.get(v1('/awards/crown'), { signal, quiet: true });
+      if (!d.installed) { setHtml(box, '<span class="text-muted">Not set up: apply migrations/season2_champion_crown.sql.</span>'); return; }
+      const c = d.crown;
+      if (!c) { setHtml(box, '<span class="text-muted">No World Series champion is recorded yet.</span>'); return; }
+      const art = c.image
+        ? (c.image.league_year_id === c.league_year_id ? `artwork uploaded for ${c.league_year}` : `no ${c.league_year} artwork yet, showing the ${c.image.league_year} version`)
+        : 'no artwork uploaded';
+      const img = c.image ? `<div class="mt-1"><img src="${esc(v1(c.image.path))}" alt="The ${esc(c.image.league_year)} crown" height="96"></div>` : '';
+      setHtml(box, raw(`<div>Reigning champion: <strong>${esc(c.team_abbrev)}</strong> (${esc(c.league_year)}). Shown on players: ${c.enabled ? 'on' : 'off'}; ${esc(c.player_ids.length)} players wear it; ${esc(art)}.</div>${img}`));
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      setHtml(box, html`<span class="text-danger">${e.message}</span>`);
+    }
+  }
+
+  async function uploadCrown() {
+    const status = $('crown-status');
+    const lyid = Number(ly.get());
+    const file = $('crown-file').files[0];
+    if (!lyid) { status.textContent = 'Pick the league year the title was won.'; return; }
+    if (!file) { status.textContent = 'Choose the crown image first.'; return; }
+    const body = new FormData();
+    body.append('image', file);
+    status.textContent = 'Uploading…';
+    try {
+      const j = await api.post(v1(`/awards/crown/image/${lyid}`), body, { admin: true });
+      status.textContent = `Saved: ${Math.round(j.bytes / 1024)} KB of ${j.mime}.`;
+      toast.success('Crown artwork saved');
+      $('crown-file').value = '';
+      await loadCrown();
+    } catch (e) { status.textContent = `Error: ${e.message}`; }
+  }
+
   // --- wiring
   on($('aw-code'), 'change', toggleFields, signal);
   on($('aw-q'), 'input', () => { clearTimeout(st.debounce); st.debounce = setTimeout(search, 250); }, signal);
@@ -206,6 +251,7 @@ async function mountAwards(sec, { signal, ly }) {
       } else if (a === 'assign') await assign();
       else if (a === 'refresh') await loadBoard();
       else if (a === 'sync') await syncPostseason();
+      else if (a === 'crown-upload') await uploadCrown();
       else if (a === 'revoke') {
         if (!await confirm({ title: `Revoke ${btn.dataset.label}?`, danger: true, confirmLabel: 'Revoke' })) return;
         await api.del(v1(`/awards/${btn.dataset.id}`));
@@ -225,6 +271,7 @@ async function mountAwards(sec, { signal, ly }) {
     toggleFields();
   }).catch(() => { setHtml($('aw-code'), '<option value="">Failed to load</option>'); });
   await loadBoard();
+  loadCrown();
   return { refresh: () => { setSelected(null); loadBoard(); } };
 }
 
