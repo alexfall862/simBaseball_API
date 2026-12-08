@@ -78,6 +78,7 @@ PROTECTED: Tuple[Tuple[str, str], ...] = (
     ("POST", "/api/v1/player-ops/progress-all"),
     # awards (admin-entered)
     ("POST", "/api/v1/awards/sync-postseason"),
+    ("POST", "/api/v1/awards/crown/image/"),
 )
 
 

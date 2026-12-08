@@ -12,9 +12,15 @@ Endpoints (all under /api/v1):
     POST   /awards/team                   — give a whole roster one award (pennant/ring)
     POST   /awards/sync-postseason        — backfill pennant/world_series from playoff_series
     DELETE /awards/<award_id>             — revoke one award (admin)
+
+The champions' crown (services/champion_crown.py):
+    GET    /awards/crown                  — the reigning crown and who wears it
+    GET    /awards/crown/image/<ly_id>    — a season's artwork
+    POST   /awards/crown/display          — the champion club switches it on/off
+    POST   /awards/crown/image/<ly_id>    — upload a season's artwork (admin)
 """
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
 
 from db import get_engine
@@ -28,6 +34,7 @@ from services.awards import (
     get_season_awards,
     get_awards_history,
 )
+from services import champion_crown
 
 awards_bp = Blueprint("awards", __name__)
 
@@ -248,5 +255,98 @@ def delete_award(award_id: int):
         if not removed:
             return jsonify(error="not_found", message="Award not found"), 404
         return jsonify(deleted=True, award_id=award_id), 200
+    except SQLAlchemyError as e:
+        return jsonify(error="database_error", message=str(e)), 500
+
+
+# -----------------------------------------------------------------------
+# The champions' crown
+# -----------------------------------------------------------------------
+
+@awards_bp.get("/awards/crown")
+def get_crown_route():
+    """The reigning champions' crown: whose it is, whether they show it, the
+    artwork to draw and the players who wear it."""
+    engine = get_engine()
+    try:
+        with engine.begin() as conn:  # begin(): first call may create awards tables
+            return jsonify(champion_crown.get_crown(conn)), 200
+    except SQLAlchemyError as e:
+        return jsonify(error="database_error", message=str(e)), 500
+
+
+@awards_bp.get("/awards/crown/image/<int:league_year_id>")
+def get_crown_image_route(league_year_id: int):
+    """A season's crown artwork. The interface asks with ?v=<version>, so a
+    reply can be kept for good: new artwork comes under a new address."""
+    engine = get_engine()
+    try:
+        with engine.connect() as conn:
+            found = champion_crown.get_image(conn, league_year_id)
+    except SQLAlchemyError as e:
+        return jsonify(error="database_error", message=str(e)), 500
+    if not found:
+        return jsonify(error="not_found", message="No crown artwork for that season"), 404
+    data, mime = found
+    resp = Response(data, mimetype=mime)
+    resp.headers["Cache-Control"] = (
+        "public, max-age=31536000, immutable" if request.args.get("v")
+        else "public, max-age=300")
+    return resp
+
+
+@awards_bp.post("/awards/crown/display")
+def post_crown_display():
+    """
+    The reigning champion club switches the crown on its players on or off.
+    A club action, checked by the club token (X-Org-Token, ORG_TOKEN_MODE)
+    like free agency offers; 403 for any club but the champion.
+
+    Body: {org_id, enabled}
+    """
+    data = request.get_json(force=True) or {}
+    try:
+        org_id = int(data["org_id"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify(error="validation_error", message="org_id is required"), 400
+    if not isinstance(data.get("enabled"), bool):
+        return jsonify(error="validation_error", message="enabled must be true or false"), 400
+
+    from services.org_auth import check_org_request
+    denied = check_org_request(org_id)
+    if denied:
+        return denied
+
+    engine = get_engine()
+    try:
+        with engine.begin() as conn:
+            return jsonify(champion_crown.set_enabled(conn, org_id, data["enabled"])), 200
+    except PermissionError as e:
+        return jsonify(error="forbidden", message=str(e)), 403
+    except ValueError as e:
+        return jsonify(error="validation_error", message=str(e)), 400
+    except SQLAlchemyError as e:
+        return jsonify(error="database_error", message=str(e)), 500
+
+
+@awards_bp.post("/awards/crown/image/<int:league_year_id>")
+def post_crown_image(league_year_id: int):
+    """
+    Upload a season's crown artwork (admin; on the admin route guard).
+    multipart/form-data with the file in `image`: a PNG or WebP with a
+    transparent background, at most 2 MB.
+    """
+    upload = request.files.get("image")
+    if upload is None:
+        return jsonify(error="validation_error", message="send the file as 'image'"), 400
+    # One byte past the limit is enough to know the file is too large.
+    data = upload.stream.read(champion_crown.MAX_IMAGE_BYTES + 1)
+
+    engine = get_engine()
+    try:
+        with engine.begin() as conn:
+            return jsonify(champion_crown.save_image(conn, league_year_id, data)), 201
+    except ValueError as e:
+        return jsonify(error="validation_error", message=str(e)), 400
     except SQLAlchemyError as e:
         return jsonify(error="database_error", message=str(e)), 500

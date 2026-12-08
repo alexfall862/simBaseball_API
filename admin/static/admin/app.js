@@ -7352,13 +7352,18 @@
             const o = document.createElement('option');
             o.value = ly.id; o.textContent = ly.league_year; sel.appendChild(o);
           });
+          const crownSel = document.getElementById('crown-lyid');
+          if (crownSel) crownSel.innerHTML = sel.innerHTML;
           loadAwardBoard();
+          loadCrown();
         });
     } else {
       loadAwardBoard();
+      loadCrown();
     }
     if (!awState.inited) {
       awState.inited = true;
+      document.getElementById('btn-crown-upload')?.addEventListener('click', uploadCrown);
       fetch(`${API_BASE}/awards/types`, { credentials: 'include' })
         .then(r => r.json()).then(data => {
           awState.types = data.award_types || [];
@@ -7488,6 +7493,55 @@
         document.getElementById('aw-q').value = '';
         loadAwardBoard();
       }).catch(e => status.textContent = e.message);
+  }
+
+  // --- Champions' crown (artwork upload; the club switches it on itself) ---
+  function loadCrown() {
+    const box = document.getElementById('crown-current');
+    if (!box) return;
+    fetch(`${API_BASE}/awards/crown`, { credentials: 'include' })
+      .then(r => r.json()).then(data => {
+        box.textContent = '';
+        if (data.error) { box.textContent = `Error: ${data.message || data.error}`; return; }
+        if (!data.installed) { box.textContent = 'Not set up: apply migrations/season2_champion_crown.sql.'; return; }
+        const c = data.crown;
+        if (!c) { box.textContent = 'No World Series champion is recorded yet.'; return; }
+        const sel = document.getElementById('crown-lyid');
+        if (sel) sel.value = c.league_year_id;
+        const line = document.createElement('div');
+        const art = c.image
+          ? (c.image.league_year_id === c.league_year_id
+              ? `artwork uploaded for ${c.league_year}`
+              : `no ${c.league_year} artwork yet, showing the ${c.image.league_year} version`)
+          : 'no artwork uploaded';
+        line.textContent = `Reigning champion: ${c.team_abbrev} (${c.league_year}). `
+          + `Shown on players: ${c.enabled ? 'on' : 'off'}; ${c.player_ids.length} players wear it; ${art}.`;
+        box.appendChild(line);
+        if (c.image) {
+          const img = document.createElement('img');
+          img.src = `${API_BASE}${c.image.path}`;
+          img.alt = `The ${c.image.league_year} crown`;
+          img.style.cssText = 'height:96px;margin-top:6px;background:#888;border-radius:4px';
+          box.appendChild(img);
+        }
+      }).catch(e => { box.textContent = e.message; });
+  }
+
+  function uploadCrown() {
+    const status = document.getElementById('crown-status');
+    const lyid = parseInt(document.getElementById('crown-lyid').value);
+    const file = document.getElementById('crown-file').files[0];
+    if (!lyid) { status.textContent = 'Pick the season the title was won.'; return; }
+    if (!file) { status.textContent = 'Choose the crown image first.'; return; }
+    const body = new FormData();
+    body.append('image', file);
+    status.textContent = 'Uploading…';
+    fetch(`${API_BASE}/awards/crown/image/${lyid}`, { method: 'POST', credentials: 'include', body })
+      .then(r => r.json()).then(j => {
+        if (j.error) { status.textContent = `Error: ${j.message || j.error}`; return; }
+        status.textContent = `Saved: ${Math.round(j.bytes / 1024)} KB of ${j.mime}.`;
+        loadCrown();
+      }).catch(e => { status.textContent = e.message; });
   }
 
   function awSyncPostseason() {

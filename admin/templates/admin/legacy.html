@@ -3981,6 +3981,23 @@
           </div>
           <div id="aw-board" style="margin-top:10px"></div>
         </div>
+        <div class="card">
+          <h4 style="margin:0 0 6px">Champions' Crown</h4>
+          <p class="muted" style="margin:0 0 8px">The World Series winners' crown. Each champion adds one item, so upload one version per season: a PNG or WebP with a transparent background, at most 2 MB (about 512 px square is plenty). The champion club switches it on for its own players from the interface's Awards page.</p>
+          <div id="crown-current" class="muted" style="margin-bottom:8px"></div>
+          <div class="filter-row" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
+            <div>
+              <label for="crown-lyid">Season won</label>
+              <select id="crown-lyid"></select>
+            </div>
+            <div>
+              <label for="crown-file">Artwork</label>
+              <input type="file" id="crown-file" accept="image/png,image/webp">
+            </div>
+            <button id="btn-crown-upload" class="btn btn-primary">Upload Crown</button>
+          </div>
+          <div id="crown-status" class="status-msg"></div>
+        </div>
       </section>
 
       <section id="section-allstar" class="section">
