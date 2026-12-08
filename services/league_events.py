@@ -469,7 +469,7 @@ def _st_start_new_season(st, job, p):
 
 @stepper("training_camp_apply")
 def _st_camp(st, job, p):
-    return [{"title": "Training camp results", "detail": {}}]
+    return [{"title": "Spring Training results", "detail": {}}]
 
 
 @stepper("milestone")

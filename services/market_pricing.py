@@ -8,6 +8,7 @@ rolling lookback window, the engine blends real data with DEFAULT_DOLLAR_PER_WAR
 """
 
 import logging
+from datetime import timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Optional
 
@@ -258,6 +259,15 @@ def delete_market_history_entry(conn, entry_id: int) -> None:
     conn.execute(t["market"].delete().where(t["market"].c.id == entry_id))
 
 
+def _signed_at(created_at) -> Optional[str]:
+    """A naive UTC timestamp from the database as ISO-8601 with an explicit Z."""
+    if created_at is None:
+        return None
+    if isinstance(created_at, str):
+        return created_at
+    return created_at.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def get_market_summary(conn, league_year_id: int) -> Dict[str, Any]:
     """
     Return market stats for display:
@@ -302,7 +312,7 @@ def get_market_summary(conn, league_year_id: int) -> Dict[str, Any]:
     recent = conn.execute(sa_text("""
         SELECT mh.player_id, p.firstName, p.lastName,
                mh.war_at_signing, mh.total_value, mh.aav,
-               mh.years, mh.source, mh.age_at_signing
+               mh.years, mh.source, mh.age_at_signing, mh.created_at
         FROM fa_market_history mh
         JOIN simbbPlayers p ON p.id = mh.player_id
         JOIN league_years ly ON ly.id = mh.league_year_id
@@ -337,6 +347,8 @@ def get_market_summary(conn, league_year_id: int) -> Dict[str, Any]:
                 "years": int(r["years"]),
                 "age": int(r["age_at_signing"]),
                 "source": r["source"],
+                # When it was signed, in real time (UTC), for the page to show.
+                "signed_at": _signed_at(r["created_at"]),
             }
             for r in recent
         ],

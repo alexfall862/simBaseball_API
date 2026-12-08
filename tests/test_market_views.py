@@ -99,3 +99,9 @@ def test_ifa_board_carries_rules_and_phase_clock(conn):
             assert a["my_offer_status"] == "active"
     for o in get_org_ifa_offers(conn, ly, 1):
         assert o["player_name"] and isinstance(o["competitors"], list)
+
+def test_a_signing_time_reads_as_utc():
+    from datetime import datetime
+    from services import market_pricing
+    assert market_pricing._signed_at(datetime(2026, 12, 7, 18, 5)) == "2026-12-07T18:05:00Z"
+    assert market_pricing._signed_at(None) is None
