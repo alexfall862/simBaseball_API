@@ -61,9 +61,8 @@ def _n(row: Dict[str, Any], key: str) -> int:
 
 
 def _rate(value: float, digits: int = 3) -> str:
-    """Baseball's way of writing a rate: .305, 1.012."""
-    text = ("%." + str(digits) + "f") % value
-    return text[1:] if text.startswith("0.") else text
+    """A rate the way the leaderboards serve it: "0.305", "1.012"."""
+    return ("%." + str(digits) + "f") % value
 
 
 BAT_SUMS = ("g", "ab", "r", "h", "d2", "d3", "hr", "rbi", "bb", "so", "sb", "cs", "hbp")
@@ -84,8 +83,9 @@ def bat_line(row: Dict[str, Any]) -> Dict[str, Any]:
         "sb": _n(row, "sb"), "cs": _n(row, "cs"), "hbp": hbp, "tb": tb,
         "avg": _rate(avg), "obp": _rate(obp), "slg": _rate(slg), "ops": _rate(obp + slg),
         "iso": _rate(slg - avg),
-        "bb_pct": "%.1f" % (100.0 * bb / pa if pa else 0.0),
-        "k_pct": "%.1f" % (100.0 * so / pa if pa else 0.0),
+        # Shares of plate appearances, as fractions like the leaderboards'.
+        "bb_pct": _rate(bb / pa if pa else 0.0),
+        "k_pct": _rate(so / pa if pa else 0.0),
     }
 
 

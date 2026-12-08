@@ -23,9 +23,9 @@ def test_a_batting_line_works_out_its_rates():
     line = V.bat_line({"g": 3, "ab": 10, "h": 4, "d2": 1, "d3": 0, "hr": 1, "bb": 2,
                        "hbp": 0, "so": 3, "rbi": 5, "r": 2, "sb": 1})
     assert (line["pa"], line["tb"]) == (12, 8)
-    assert (line["avg"], line["obp"], line["slg"], line["ops"]) == (".400", ".500", ".800", "1.300")
-    assert (line["iso"], line["bb_pct"], line["k_pct"]) == (".400", "16.7", "25.0")
-    assert V.bat_line({})["avg"] == ".000"
+    assert (line["avg"], line["obp"], line["slg"], line["ops"]) == ("0.400", "0.500", "0.800", "1.300")
+    assert (line["iso"], line["bb_pct"], line["k_pct"]) == ("0.400", "0.167", "0.250")
+    assert V.bat_line({})["avg"] == "0.000"
 
 
 def test_a_pitching_line_works_out_its_rates():
@@ -151,7 +151,7 @@ def test_batting_by_month_is_a_row_a_month(conn):
     rows = {row["key"]: row for row in result["rows"]}
     assert sorted(rows) == [1, 2]                      # weeks 1-2, then week 5; the playoff game is apart
     assert (rows[1]["g"], rows[1]["ab"], rows[1]["h"], rows[1]["hr"]) == (2, 12, 3, 1)
-    assert rows[2]["label"] == "Month 2" and rows[2]["avg"] == ".600"
+    assert rows[2]["label"] == "Month 2" and rows[2]["avg"] == "0.600"
 
 
 def test_batting_by_opponent_and_the_postseason(conn):
@@ -221,7 +221,7 @@ def test_a_club_against_the_league_from_the_season_tables(conn):
     regular, cameo = result["players"]
     assert (regular["name"], regular["ranks"]["avg"], regular["ranks"]["hr"]) == ("Al Able", 1, 2)
     assert not cameo["in_pool"]
-    assert result["league"]["ab"] == 202 and result["league"]["avg"] == ".307"
+    assert result["league"]["ab"] == 202 and result["league"]["avg"] == "0.307"
     with pytest.raises(ValueError):
         V.club_against_league(conn, 4, 9, 1, category="fielding")
 
